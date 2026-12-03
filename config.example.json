@@ -8,7 +8,7 @@
   "watchPatterns": ["AntiCheat", "AC_"],
   "lockInterval": 0.25,
   "locks": [
-    { "path": "Humanoid.WalkSpeed", "value": 60 },
-    { "path": "Humanoid.JumpPower", "value": 120 }
+    { "path": "Humanoid.WalkSpeed", "value": 16 },
+    { "path": "Humanoid.JumpPower", "value": 50 }
   ]
 }
