@@ -1,0 +1,14 @@
+{
+  "verbose": true,
+  "reportOnDetect": false,
+  "metatableGuard": false,
+  "useBlocklist": false,
+  "blockUrls": ["anticheat.example.com", "/ac/module"],
+  "blockReturn": "{}",
+  "watchPatterns": ["AntiCheat", "AC_"],
+  "lockInterval": 0.25,
+  "locks": [
+    { "path": "Humanoid.WalkSpeed", "value": 60 },
+    { "path": "Humanoid.JumpPower", "value": 120 }
+  ]
+}
