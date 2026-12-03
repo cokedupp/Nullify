@@ -1,10 +1,10 @@
 --!nocheck
 --[[================================================================
-    Nullify  ·  v1.4  ·  core
+    Nullify  ·  v1.5  ·  core
     client-side anticheat cloaking
 
     Modules
-      0. teardown        remove a previous instance
+      0. teardown        remove a previous instance, fully
       1. selftest        report which primitives exist, degrade
       2. identity        raise to identity 8
       3. globals         scrub executor API, snapshot for diffing
@@ -22,10 +22,11 @@
      15. watchdog        re-arm everything on a timer
 
     Every hook is registered in Nullify.hooks so the debug cloak can
-    substitute the original back into any introspection.
+    substitute the original back into any introspection. Field writes
+    go through setreadonly because executors lock library tables.
 ================================================================]]
 
-local NUL_VERSION = "1.4"
+local NUL_VERSION = "1.5"
 
 local function pick(...)
 	for i = 1, select("#", ...) do
@@ -34,12 +35,18 @@ local function pick(...)
 	end
 end
 
--- instance member access raises on unknown names, so wrap it
+-- instance/table member access raises on unknown names, so wrap it
 local function member(inst, name)
 	if not inst then return nil end
 	local ok, v = pcall(function() return inst[name] end)
 	if ok then return v end
 	return nil
+end
+
+local function writable(tbl)
+	if not tbl then return false end
+	if setreadonly then pcall(setreadonly, tbl, false) end
+	return true
 end
 
 local hookfn = pick(hookfunction, replaceclosure, hookfunc, detour_function)
@@ -200,10 +207,10 @@ end
 local PRIMITIVES = {
 	"hookfunction", "replaceclosure", "hookfunc", "newcclosure", "getrenv",
 	"getgenv", "setthreadidentity", "getconnections", "gethui", "getinstances",
-	"getnilinstances", "request", "httpget", "protectgui",
+	"getnilinstances", "request", "httpget", "setreadonly", "protectgui",
 }
 
-local OPTIONAL = { protectgui = true }
+local OPTIONAL = { protectgui = true, setreadonly = true }
 
 function Nullify.selftest()
 	local report = {}
@@ -287,9 +294,12 @@ end
 
 local function scrub(tbl)
 	if type(tbl) ~= "table" then return end
+	writable(tbl)
 	for i = 1, #DENY do
 		local k = DENY[i]
-		if rawget(tbl, k) ~= nil then tbl[k] = nil end
+		if rawget(tbl, k) ~= nil then
+			pcall(function() tbl[k] = nil end)
+		end
 	end
 end
 
@@ -671,14 +681,23 @@ function Nullify.copy()
 end
 
 -- install debug/env hooks ---------------------------------------
+-- makeHook runs first, so the closure is patched even if the field
+-- cannot be written. rec.field records whether the field stuck.
 local guard = {}
 
 local function install(tbl, field, original, spoof)
 	if not original or not spoof then return end
-	local w = makeHook(original, spoof) or spoof
-	tbl[field] = w
+	local w = makeHook(original, spoof)
+	if not w then return end
 	guard[tbl] = guard[tbl] or {}
-	guard[tbl][field] = w
+	local rec = { hook = w, prev = member(tbl, field), field = false }
+	guard[tbl][field] = rec
+	if writable(tbl) then
+		rec.field = pcall(function() tbl[field] = w end)
+	end
+	if not rec.field then
+		log("field %s locked, hook only", field)
+	end
 end
 
 install(dbg, "info", origInfo, spoofInfo)
@@ -695,8 +714,12 @@ Nullify.installed = true
 track(RunService.Heartbeat:Connect(function()
 	pcall(function()
 		for tbl, fields in pairs(guard) do
-			for field, fn in pairs(fields) do
-				if tbl[field] ~= fn then tbl[field] = fn end
+			if writable(tbl) then
+				for field, rec in pairs(fields) do
+					if tbl[field] ~= rec.hook then
+						rec.field = pcall(function() tbl[field] = rec.hook end)
+					end
+				end
 			end
 		end
 		if MT then
@@ -721,6 +744,16 @@ end
 
 function Nullify.uninstall()
 	Nullify.installed = false
+	for tbl, fields in pairs(guard) do
+		pcall(setreadonly, tbl, false)
+		for field, rec in pairs(fields) do
+			if rec.prev then pcall(function() tbl[field] = rec.prev end) end
+		end
+	end
+	for conn in pairs(Nullify.connections) do
+		pcall(function() conn:Disconnect() end)
+	end
+	Nullify.connections = {}
 	for original, restorer in pairs(Nullify.restore) do
 		pcall(hookfn, original, restorer)
 	end
