@@ -4,6 +4,13 @@ local PATTERNS = { "anti", "cheat", "guard", "detect", "secur", "protect", "hype
 local SIGNALS = { "Heartbeat", "Stepped", "RenderStepped", "PreRender", "CharacterAdded", "DescendantAdded", "ChildAdded", "PlayerAdded" }
 local LIMIT = 40
 
+local function member(inst, name)
+	if not inst then return nil end
+	local ok, v = pcall(function() return inst[name] end)
+	if ok then return v end
+	return nil
+end
+
 local function suspect(name)
 	if type(name) ~= "string" or name == "" then return nil end
 	local n = string.lower(name)
@@ -53,9 +60,13 @@ line("")
 if getconnections then
 	line("suspect connections:")
 	local RunService, Players = game:GetService("RunService"), game:GetService("Players")
+	local LocalPlayer = Players.LocalPlayer
 	local total = 0
 	for _, name in ipairs(SIGNALS) do
-		local sig = RunService[name] or (Players.LocalPlayer and Players.LocalPlayer[name]) or Players[name] or game[name]
+		local sig = member(RunService, name)
+			or member(LocalPlayer, name)
+			or member(Players, name)
+			or member(game, name)
 		if sig then
 			local ok, conns = pcall(getconnections, sig)
 			if ok then
