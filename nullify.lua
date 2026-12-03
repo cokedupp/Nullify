@@ -1,12 +1,12 @@
 --!nocheck
 --[[================================================================
-    Nullify  ·  v1.5  ·  core
+    Nullify  ·  v1.6  ·  core
     client-side anticheat cloaking
 
     Modules
       0. teardown        remove a previous instance, fully
       1. selftest        report which primitives exist, degrade
-      2. identity        raise to identity 8
+      2. identity        default 2 (8 trips admin identity check)
       3. globals         scrub executor API, snapshot for diffing
       4. debug cloak     spoof info / getinfo / get-setupvalue
       5. env cloak       spoof getfenv / setfenv
@@ -16,17 +16,14 @@
       9. blocklist       answer known anticheat URLs with a stub
      10. census          enumerate detector scripts
      11. kill / mute     disable a detector, cut its connections
-     12. gui cloak       gethui + protectgui
-     13. locks           respawn-safe property re-application
-     14. diagnostics     dump, globalDiff
-     15. watchdog        re-arm everything on a timer
-
-    Every hook is registered in Nullify.hooks so the debug cloak can
-    substitute the original back into any introspection. Field writes
-    go through setreadonly because executors lock library tables.
+     12. compat         Admin preset, Kill blocker, newindex guard
+     13. gui cloak       gethui + protectgui (elevates to 7 briefly)
+     14. locks           respawn-safe property re-application, yieldable
+     15. diagnostics     dump, globalDiff
+     16. watchdog        re-arm everything on a timer
 ================================================================]]
 
-local NUL_VERSION = "1.5"
+local NUL_VERSION = "1.6"
 
 local function pick(...)
 	for i = 1, select("#", ...) do
@@ -35,7 +32,6 @@ local function pick(...)
 	end
 end
 
--- instance/table member access raises on unknown names, so wrap it
 local function member(inst, name)
 	if not inst then return nil end
 	local ok, v = pcall(function() return inst[name] end)
@@ -53,6 +49,8 @@ local hookfn = pick(hookfunction, replaceclosure, hookfunc, detour_function)
 local newcc  = pick(newcclosure) or function(f) return f end
 local genv   = pick(getgenv) and getgenv() or _G
 local renv   = pick(getrenv) and getrenv() or getfenv(0)
+local setid  = pick(setthreadidentity, set_thread_identity)
+local getid  = pick(getthreadidentity, get_thread_identity)
 
 -- 0. teardown ---------------------------------------------------
 if genv.Nullify and genv.Nullify.installed and genv.Nullify.uninstall then
@@ -62,7 +60,7 @@ end
 local BOOT = genv.NULLIFY_BOOT or {}
 
 local CONFIG = {
-	identity          = true,
+	identity          = 2,
 	cleanGlobals      = true,
 	cloakDebug        = true,
 	cloakEnvironments = true,
@@ -73,6 +71,7 @@ local CONFIG = {
 	useBlocklist      = false,
 	blockUrls         = {},
 	blockReturn       = "{}",
+	compat            = "",
 	lockInterval      = 0.25,
 	watchInterval     = 0.5,
 	verbose           = true,
@@ -207,7 +206,7 @@ end
 local PRIMITIVES = {
 	"hookfunction", "replaceclosure", "hookfunc", "newcclosure", "getrenv",
 	"getgenv", "setthreadidentity", "getconnections", "gethui", "getinstances",
-	"getnilinstances", "request", "httpget", "setreadonly", "protectgui",
+	"getnilinstances", "request", "httpget", "setreadonly", "getgc", "protectgui",
 }
 
 local OPTIONAL = { protectgui = true, setreadonly = true }
@@ -216,7 +215,7 @@ function Nullify.selftest()
 	local report = {}
 	for _, name in ipairs(PRIMITIVES) do
 		local ok = false
-		if name == "setthreadidentity" then ok = pick(setthreadidentity, set_thread_identity) ~= nil
+		if name == "setthreadidentity" then ok = setid ~= nil
 		elseif name == "gethui" then ok = pick(gethui, get_hidden_gui) ~= nil
 		elseif name == "request" then ok = pick(request, http_request) ~= nil
 		elseif name == "protectgui" then ok = pick(protectgui, syn and syn.protect_gui) ~= nil
@@ -242,9 +241,10 @@ end
 Nullify.selftest()
 
 -- 2. identity ---------------------------------------------------
-if CONFIG.identity then
-	local setid = pick(setthreadidentity, set_thread_identity)
-	if setid then pcall(setid, 8) end
+-- 8 is the executor default and the strongest identity, but Adonis
+-- treats it as a tell. 2 matches a normal LocalScript.
+if CONFIG.identity and setid then
+	pcall(setid, CONFIG.identity)
 end
 
 -- 3. globals ----------------------------------------------------
@@ -403,7 +403,7 @@ if CONFIG.metatableGuard and getrawmetatable then
 end
 
 -- 8. module watch -----------------------------------------------
-local PATTERNS = { "anti", "cheat", "guard", "detect", "secur", "protect", "hyperion", "exploit" }
+local PATTERNS = { "anti", "cheat", "guard", "detect", "secur", "protect", "hyperion", "exploit", "adonis" }
 
 local function matches(url)
 	url = string.lower(tostring(url))
@@ -465,7 +465,7 @@ end
 -- 10. census ----------------------------------------------------
 local CENSUS = {
 	"anti", "cheat", "guard", "detect", "secur", "protect", "hyperion",
-	"monitor", "sanity", "verif", "warn",
+	"monitor", "sanity", "verif", "warn", "adonis",
 }
 
 local function suspect(name)
@@ -579,8 +579,49 @@ function Nullify.watchScript(pattern, interval)
 	return handle
 end
 
--- 12. gui cloak -------------------------------------------------
+-- 12. compat ----------------------------------------------------
+-- Adonis' AE kicks through a table with a Kill method, and names its
+-- detector scripts Core.Anti*. Blocking Kill stops the kick path.
+function Nullify.blockKill()
+	if not getgc then return 0 end
+	local seen, n = {}, 0
+	for _, v in ipairs(getgc(true)) do
+		if type(v) == "table" then
+			local kill = rawget(v, "Kill")
+			if type(kill) == "function" and not seen[kill] then
+				seen[kill] = true
+				if makeHook(kill, function() end) then n = n + 1 end
+			end
+		end
+	end
+	return n
+end
+
+-- __newindex passthrough, mirrors the published bypass
+function Nullify.guardNewIndex()
+	if not getrawmetatable then return false end
+	local ok, mt = pcall(getrawmetatable, Game)
+	if not ok or type(mt) ~= "table" or type(mt.__newindex) ~= "function" then return false end
+	local orig = mt.__newindex
+	pcall(setreadonly, mt, false)
+	local w = makeHook(orig, function(t, k, v)
+		return orig(t, k, v)
+	end)
+	pcall(setreadonly, mt, true)
+	return w ~= nil
+end
+
+function Nullify.adonis()
+	if setid then pcall(setid, 2) end
+	local n = Nullify.blockKill()
+	Nullify.guardNewIndex()
+	Nullify.detect("compat", "adonis preset, blocked " .. n .. " Kill methods")
+end
+
+-- 13. gui cloak -------------------------------------------------
 function Nullify.hide(inst)
+	local prev = getid and getid() or nil
+	if setid then pcall(setid, 7) end
 	local hui = pick(gethui, get_hidden_gui)
 	if hui then
 		if not pcall(function() inst.Parent = hui() end) then
@@ -589,10 +630,11 @@ function Nullify.hide(inst)
 	end
 	local pg = pick(protectgui, syn and syn.protect_gui)
 	if pg then pcall(pg, inst) end
+	if setid and prev then pcall(setid, prev) end
 	return inst
 end
 
--- 13. locks -----------------------------------------------------
+-- 14. locks -----------------------------------------------------
 local function resolve(path)
 	local node = LocalPlayer.Character
 	if not node then return nil end
@@ -613,6 +655,14 @@ function Nullify.lockInstance(inst, props)
 	Nullify.locks[#Nullify.locks + 1] = { inst = inst, props = props }
 	for prop, value in pairs(props) do
 		pcall(function() inst[prop] = value end)
+	end
+end
+
+-- stop fighting a property, e.g. when the server resets it every tick
+function Nullify.yield(path)
+	for i = #Nullify.locks, 1, -1 do
+		local spec = Nullify.locks[i]
+		if spec.path == path then table.remove(Nullify.locks, i) end
 	end
 end
 
@@ -640,7 +690,7 @@ track(LocalPlayer.CharacterAdded:Connect(function()
 	pcall(applyLocks)
 end))
 
--- 14. diagnostics ------------------------------------------------
+-- 15. diagnostics ------------------------------------------------
 function Nullify.guard(name, fn)
 	return function(...)
 		local ok, res = pcall(fn, ...)
@@ -653,7 +703,7 @@ function Nullify.dump()
 	local out = {
 		"Nullify " .. NUL_VERSION,
 		"executor: " .. tostring(pick(identifyexecutor) and identifyexecutor() or "?"),
-		"identity: " .. tostring(pick(getthreadidentity) and getthreadidentity() or "?"),
+		"identity: " .. tostring(getid and getid() or "?"),
 		"place: " .. tostring(game.PlaceId) .. " job: " .. tostring(game.JobId),
 		"hooks: " .. tostring(count(Nullify.hooks)),
 		"detections: " .. tostring(#Nullify.detections),
@@ -681,8 +731,6 @@ function Nullify.copy()
 end
 
 -- install debug/env hooks ---------------------------------------
--- makeHook runs first, so the closure is patched even if the field
--- cannot be written. rec.field records whether the field stuck.
 local guard = {}
 
 local function install(tbl, field, original, spoof)
@@ -708,7 +756,11 @@ install(dbg, "getupvalues", origGetUps, spoofGetUps)
 install(renv, "getfenv", origGetfenv, spoofGetfenv)
 install(renv, "setfenv", origSetfenv, spoofSetfenv)
 
--- 15. watchdog ---------------------------------------------------
+if CONFIG.compat == "adonis" then
+	Nullify.adonis()
+end
+
+-- 16. watchdog ---------------------------------------------------
 Nullify.installed = true
 
 track(RunService.Heartbeat:Connect(function()
