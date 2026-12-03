@@ -1,8 +1,8 @@
 --!nocheck
 -- Nullify loader — integrity pin, disk cache, teleport re-injection
-local VERSION    = "1.0"
+local VERSION    = "1.4"
 local RAW        = "https://raw.githubusercontent.com/cokedupp/Nullify/main/nullify.lua"
-local MIRROR     = ""
+local MIRROR     = "https://cdn.jsdelivr.net/gh/cokedupp/Nullify@main/nullify.lua"
 local CONFIG_URL = ""
 local REPORT_URL = ""
 local CACHE      = "nullify_cache.lua"
@@ -19,6 +19,7 @@ local genv = pick(getgenv) and getgenv() or _G
 local req = pick(request, http_request, syn and syn.request)
 
 local function fetch(url)
+	if not url or url == "" then return nil end
 	if req then
 		local ok, res = pcall(req, {
 			Url = url,
@@ -29,8 +30,15 @@ local function fetch(url)
 			return res.Body
 		end
 	end
-	local ok, body = pcall(game.HttpGet, game, url)
-	if ok and type(body) == "string" and #body > 0 then return body end
+	local get = nil
+	do
+		local ok, v = pcall(function() return game.HttpGet end)
+		if ok then get = v end
+	end
+	if get then
+		local ok, body = pcall(get, game, url)
+		if ok and type(body) == "string" and #body > 0 then return body end
+	end
 	return nil
 end
 
