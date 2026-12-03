@@ -1,6 +1,6 @@
 --!nocheck
 --[[================================================================
-    Nullify  ·  v1.0  ·  core
+    Nullify  ·  v1.4  ·  core
     client-side anticheat cloaking
 
     Modules
@@ -25,13 +25,21 @@
     substitute the original back into any introspection.
 ================================================================]]
 
-local NUL_VERSION = "1.3"
+local NUL_VERSION = "1.4"
 
 local function pick(...)
 	for i = 1, select("#", ...) do
 		local v = select(i, ...)
 		if v ~= nil then return v end
 	end
+end
+
+-- instance member access raises on unknown names, so wrap it
+local function member(inst, name)
+	if not inst then return nil end
+	local ok, v = pcall(function() return inst[name] end)
+	if ok then return v end
+	return nil
 end
 
 local hookfn = pick(hookfunction, replaceclosure, hookfunc, detour_function)
@@ -147,8 +155,11 @@ if BOOT.configUrl and BOOT.configUrl ~= "" then
 			if ok and type(res) == "table" and res.StatusCode == 200 then body = res.Body end
 		end
 		if not body then
-			local ok, b = pcall(game.HttpGet, game, BOOT.configUrl)
-			if ok then body = b end
+			local g = member(Game, "HttpGet")
+			if g then
+				local ok, b = pcall(g, BOOT.configUrl)
+				if ok then body = b end
+			end
 		end
 		if not body then return end
 		local ok, decoded = pcall(HttpService.JSONDecode, HttpService, body)
@@ -189,8 +200,10 @@ end
 local PRIMITIVES = {
 	"hookfunction", "replaceclosure", "hookfunc", "newcclosure", "getrenv",
 	"getgenv", "setthreadidentity", "getconnections", "gethui", "getinstances",
-	"getnilinstances", "request", "protectgui",
+	"getnilinstances", "request", "httpget", "protectgui",
 }
+
+local OPTIONAL = { protectgui = true }
 
 function Nullify.selftest()
 	local report = {}
@@ -200,9 +213,16 @@ function Nullify.selftest()
 		elseif name == "gethui" then ok = pick(gethui, get_hidden_gui) ~= nil
 		elseif name == "request" then ok = pick(request, http_request) ~= nil
 		elseif name == "protectgui" then ok = pick(protectgui, syn and syn.protect_gui) ~= nil
+		elseif name == "httpget" then ok = member(HttpService, "HttpGet") ~= nil or member(Game, "HttpGet") ~= nil
 		else ok = _G[name] ~= nil or genv[name] ~= nil end
-		report[#report + 1] = name .. "=" .. (ok and "ok" or "MISSING")
-		if not ok then log("degraded: %s", name) end
+		if ok then
+			report[#report + 1] = name .. "=ok"
+		elseif OPTIONAL[name] then
+			report[#report + 1] = name .. "=optional"
+		else
+			report[#report + 1] = name .. "=MISSING"
+			log("degraded: %s", name)
+		end
 	end
 	if not hookfn then
 		CONFIG.cloakDebug, CONFIG.cloakEnvironments, CONFIG.cloakConnections = false, false, false
@@ -392,21 +412,24 @@ local function blocked(url)
 	return false
 end
 
-if CONFIG.watchHttp and HttpService.HttpGet then
-	for _, name in ipairs({ "HttpGet", "HttpGetAsync" }) do
-		local fn = HttpService[name]
-		if fn then
-			makeHook(fn, function(url, ...)
-				if blocked(url) then
-					Nullify.detect("block", tostring(url))
-					return CONFIG.blockReturn
-				end
-				local hit = matches(url)
-				if hit then Nullify.detect("http", hit .. " -> " .. tostring(url)) end
-				return fn(url, ...)
-			end)
-		end
+if CONFIG.watchHttp then
+	local seen = {}
+	local function hookHttp(fn)
+		if not fn or seen[fn] then return end
+		seen[fn] = true
+		makeHook(fn, function(url, ...)
+			if blocked(url) then
+				Nullify.detect("block", tostring(url))
+				return CONFIG.blockReturn
+			end
+			local hit = matches(url)
+			if hit then Nullify.detect("http", hit .. " -> " .. tostring(url)) end
+			return fn(url, ...)
+		end)
 	end
+	hookHttp(member(HttpService, "HttpGet"))
+	hookHttp(member(HttpService, "HttpGetAsync"))
+	hookHttp(member(Game, "HttpGet"))
 end
 
 if CONFIG.watchRequire and renv.require then
@@ -482,10 +505,13 @@ local MUTE_SIGNALS = {
 }
 
 local function signalFor(name)
-	if RunService[name] then return RunService[name] end
-	if name == "CharacterAdded" or name == "CharacterRemoving" then return LocalPlayer[name] end
-	if name == "PlayerAdded" then return Players.PlayerAdded end
-	return Game[name]
+	local sig = member(RunService, name)
+	if sig then return sig end
+	if name == "CharacterAdded" or name == "CharacterRemoving" then
+		return member(LocalPlayer, name)
+	end
+	if name == "PlayerAdded" then return member(Players, name) end
+	return member(Game, name)
 end
 
 function Nullify.mute(inst)
@@ -645,8 +671,6 @@ function Nullify.copy()
 end
 
 -- install debug/env hooks ---------------------------------------
--- assign the wrapped closure to the field so the field itself
--- reports as a C function, and register it for the watchdog
 local guard = {}
 
 local function install(tbl, field, original, spoof)
