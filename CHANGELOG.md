@@ -1,4 +1,12 @@
 # Changelog
+## 1.4
+- Fixed: `HttpService.HttpGet` raises instead of returning nil on executors that only
+  expose `game.HttpGet`; members are now resolved through pcall and both locations are tried
+- Fixed: `signalFor` raised on every signal that isn't a `RunService` member, so `mute`
+  never connected to anything. Same fix, and it now walks RunService -> LocalPlayer -> Players -> game
+- `probe.lua` and `killswitch.lua` had the identical signal-lookup bug; fixed
+- `protectgui` reported as `optional` rather than `MISSING`
+- Loader: version bumped, mirror restored, empty URLs skipped
 
 ## 1.3
 - Fixed: debug/env spoofs are now assigned to their fields as C closures and
