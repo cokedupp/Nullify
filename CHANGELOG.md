@@ -1,4 +1,14 @@
 # Changelog
+## 1.5
+- Fixed: field writes to `debug` / the global env failed on executors that mark library
+  tables readonly. Tables are unlocked with `setreadonly` and every write is pcall'd;
+  the hook is installed first so a failed write degrades to hook-only instead of aborting
+- Fixed: an orphaned watchdog from a previous run retried the failing write every frame
+  and flooded the console. `uninstall` now disconnects every tracked connection
+- `uninstall` restores the field's pre-hook value instead of leaving a stale wrapper
+- Watchdog only rewrites a field that actually drifted, and skips locked tables
+- `setreadonly` added to selftest as optional
+
 ## 1.4
 - Fixed: `HttpService.HttpGet` raises instead of returning nil on executors that only
   expose `game.HttpGet`; members are now resolved through pcall and both locations are tried
