@@ -1,12 +1,12 @@
 --!nocheck
 -- Nullify loader — integrity pin, disk cache, teleport re-injection
-local VERSION   = "1.2"
-local RAW       = "https://raw.githubusercontent.com/cokedupp/Nullify/main/nullify.lua"
-local MIRROR    = "https://cdn.jsdelivr.net/gh/cokedupp/Nullify@main/nullify.lua"
+local VERSION    = "1.0"
+local RAW        = "https://raw.githubusercontent.com/cokedupp/Nullify/main/nullify.lua"
+local MIRROR     = ""
 local CONFIG_URL = ""
 local REPORT_URL = ""
-local CACHE     = "nullify_cache.lua"
-local PIN       = ""
+local CACHE      = "nullify_cache.lua"
+local PIN        = ""
 
 local function pick(...)
 	for i = 1, select("#", ...) do
