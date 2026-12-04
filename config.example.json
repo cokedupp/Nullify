@@ -1,6 +1,6 @@
 {
   "identity": 2,
-  "compat": "strict",
+  "profile": "standard"
   "killFilter": true,
   "verbose": true,
   "reportOnDetect": false,
