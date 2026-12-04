@@ -1,4 +1,23 @@
 # Changelog
+## 2.2
+- `debug.info`, `debug.getinfo`, `getfenv` and `setfenv` did not shift stack levels. The wrapper
+  adds a frame, so `getfenv(1)` handed back Nullify's own environment and `debug.info(1, …)`
+  reported Nullify's chunk. Numeric levels shift by one; the no-argument form resolves to the
+  caller
+- `setfenv` with a numeric level or no argument resolved to the wrong frame
+- Kick capture stores `debug.traceback`, so the failing check is identifiable
+- `blockKick(on, patterns)`: swallows matching client-side kicks. Default off
+- Output capture over `warn` and `print`, 300-entry ring, optional file append via `captureFile`
+- Remote spy with argument previews, 200-entry ring
+- `muteRemote(patterns)`: drop `FireServer`/`InvokeServer` calls by remote name
+- `exempt(name)`: census and kill skip these
+- GUI panel with verify, bench, audit, kick, copy and uninstall
+- `rejoin()`
+- Per-place config via a `places` map
+- `shield` alias, `ladder()`
+- Numeric comparison in locks tolerates float drift
+- `warn` and `print` added to selftest as optional
+
 ## 2.1
 - Kick capture. `__namecall` sees `Kick`, records the reason with a timestamp to
   `nullify_kicks.log` before the process dies, and keeps it in `Nullify.lastKick`. Survives the
