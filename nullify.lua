@@ -1,13 +1,13 @@
 --!nocheck
 --[[================================================================
-    Nullify  ·  v2.2.1
+    Nullify  ·  v2.2.2
 
-    hookfunction redirects the closure, so a hook calls the ORIGINAL
-    IT RETURNS. That original must be a local declared BEFORE the
-    hook function literal, or it resolves to a nil global.
-
-    Install is sliced one step per frame. Heavy scans yield. Spoofs
-    take a no-pcall fast path and shift numeric stack levels.
+    Rules this file follows, learned the hard way:
+      1. hookfunction redirects the closure. A hook must call the
+         ORIGINAL, which makeHook stashes in REALS before returning.
+      2. Hooks read `REALS.key or origX`, never a bare upvalue that
+         might not be bound yet.
+      3. Never call anything without a fallback in a hot path.
 
     Profiles
       stealth   nothing at all
@@ -16,7 +16,7 @@
       full      + Kill blocker + newindex guard
 ================================================================]]
 
-local NUL_VERSION = "2.2.1"
+local NUL_VERSION = "2.2.2"
 
 local function pick(...)
 	for i = 1, select("#", ...) do
@@ -73,6 +73,7 @@ local CONFIG = {
 	cloakDebug        = true,
 	cloakEnvironments = true,
 	cloakConnections  = true,
+	cloakTraceback    = false,
 	watchHttp         = true,
 	watchRequire      = true,
 	namecall          = true,
@@ -150,6 +151,9 @@ Nullify.installed   = false
 Nullify.ready       = false
 Nullify.lastKick    = nil
 
+-- every hook's true original lives here, written by makeHook
+local REALS = {}
+
 local function count(t)
 	local n = 0
 	for _ in pairs(t) do n = n + 1 end
@@ -166,7 +170,8 @@ local function fail(where, err)
 	end
 end
 
-local function makeHook(original, replacement)
+-- returns wrapper, original. Writes the original to REALS[key] first.
+local function makeHook(original, replacement, key)
 	if not original or not hookfn then return nil, nil end
 	local wrapped = newcc(replacement)
 	local ok, ret = pcall(hookfn, original, wrapped)
@@ -175,6 +180,7 @@ local function makeHook(original, replacement)
 		return nil, nil
 	end
 	local old = ret or original
+	if key then REALS[key] = old end
 	Nullify.hooks[wrapped] = old
 	Nullify.closures[wrapped] = true
 	Nullify.restore[original] = old
@@ -185,6 +191,13 @@ local function track(conn)
 	Nullify.connections[conn] = true
 	return conn
 end
+
+-- originals captured before anything is hooked ------------------
+local origWarn     = renv.warn
+local origPrint    = renv.print
+local origRequire  = renv.require
+local origConns    = pick(getconnections)
+local origGc       = pick(getgc)
 
 -- profile -------------------------------------------------------
 CONFIG.autoProfile = BOOT.autoProfile ~= false
@@ -618,7 +631,6 @@ local origGetUp   = dbg and dbg.getupvalue
 local origSetUp   = dbg and dbg.setupvalue
 local origGetUps  = dbg and dbg.getupvalues
 
-local REALS = {}
 local spoofInfo, spoofGetinfo, spoofGetUp, spoofSetUp, spoofGetUps
 
 if CONFIG.cloakDebug and origInfo then
@@ -734,6 +746,23 @@ if CONFIG.cloakEnvironments and origGetfenv then
 	end
 end
 
+-- optional traceback cloak --------------------------------------
+local origTraceback = dbg and dbg.traceback
+local spoofTraceback
+
+if CONFIG.cloakTraceback and origTraceback then
+	spoofTraceback = function(msg, level)
+		local real = REALS.traceback or origTraceback
+		local ok, res = pcall(real, msg, (tonumber(level) or 1) + 1)
+		if not ok or type(res) ~= "string" then return res end
+		local kept = {}
+		for line in res:gmatch("[^\n]+") do
+			if not line:find("=nullify:", 1, true) then kept[#kept + 1] = line end
+		end
+		return table.concat(kept, "\n")
+	end
+end
+
 local MT
 if CONFIG.metatableGuard and getrawmetatable then
 	local ok, mt = pcall(getrawmetatable, Game)
@@ -832,14 +861,14 @@ local function signalFor(name)
 end
 
 function Nullify.mute(inst)
-	if typeof(inst) ~= "Instance" or not getconnections then return 0 end
-	local gc = REALS.getconnections or getconnections
+	if typeof(inst) ~= "Instance" or not origConns then return 0 end
+	local gc = REALS.getconnections or origConns
 	local n = 0
 	for _, name in ipairs(MUTE_SIGNALS) do
 		local ok, sig = pcall(signalFor, name)
 		if ok and sig then
 			local okc, conns = pcall(gc, sig)
-			if okc then
+			if okc and type(conns) == "table" then
 				for i = 1, #conns do
 					local c = conns[i]
 					local owner
@@ -889,14 +918,14 @@ end
 
 -- audit ----------------------------------------------------------
 function Nullify.audit()
-	local gc = REALS.getconnections or getconnections
+	local gc = REALS.getconnections or origConns
 	if not gc then return {} end
 	local map = {}
 	for _, name in ipairs(MUTE_SIGNALS) do
 		local ok, sig = pcall(signalFor, name)
 		if ok and sig then
 			local okc, conns = pcall(gc, sig)
-			if okc then
+			if okc and type(conns) == "table" then
 				for i = 1, #conns do
 					local owner
 					pcall(function() owner = conns[i].Script end)
@@ -928,8 +957,8 @@ end
 
 -- strict --------------------------------------------------------
 function Nullify.blockKill()
-	if not getgc then return end
-	local gc = REALS.getgc or getgc
+	if not origGc then return end
+	local gc = REALS.getgc or origGc
 	local info = REALS.info or origInfo
 	local seen = {}
 	local hits = 0
@@ -979,11 +1008,10 @@ function Nullify.guardNewIndex()
 		if ok2 then wasReadonly = ro end
 	end
 	pcall(setreadonly, mt, false)
-	local old
-	local w
-	w, old = makeHook(orig, function(t, k, v)
-		return old(t, k, v)
-	end)
+	local w = makeHook(orig, function(t, k, v)
+		local real = REALS.newindex or orig
+		return real(t, k, v)
+	end, "newindex")
 	if w and wasReadonly ~= nil then pcall(setreadonly, mt, wasReadonly) end
 	return w ~= nil
 end
@@ -1286,6 +1314,11 @@ function Nullify.verify()
 		check("capture.hooks", okw and okp, "warn or print hook threw")
 	end
 
+	if CONFIG.cloakConnections and origConns then
+		local okc = pcall(REALS.getconnections or origConns, RunService.Heartbeat)
+		check("connections.hook", okc, "getconnections hook threw")
+	end
+
 	if setid and getid then
 		check("identity", getid() == CONFIG.identity, "identity is " .. tostring(getid()))
 	end
@@ -1387,9 +1420,8 @@ local guard = {}
 
 local function install(tbl, field, key, original, spoof)
 	if not original or not spoof then return end
-	local w, old = makeHook(original, spoof)
+	local w = makeHook(original, spoof, key)
 	if not w then return end
-	if old then REALS[key] = old end
 	guard[tbl] = guard[tbl] or {}
 	local rec = { hook = w, prev = member(tbl, field), field = false }
 	guard[tbl][field] = rec
@@ -1415,26 +1447,21 @@ if CONFIG.cleanGlobals then
 	end)
 end
 
-if CONFIG.capture then
+if CONFIG.capture and origWarn then
 	step(function()
-		if renv.warn then
-			local old
-			local w
-			w, old = makeHook(renv.warn, function(...)
-				pushCapture("warn", ...)
-				return old(...)
-			end)
-			if w then REALS.warn = old end
-		end
-		if renv.print then
-			local old
-			local w
-			w, old = makeHook(renv.print, function(...)
-				pushCapture("print", ...)
-				return old(...)
-			end)
-			if w then REALS.print = old end
-		end
+		makeHook(origWarn, function(...)
+			pushCapture("warn", ...)
+			return (REALS.warn or origWarn)(...)
+		end, "warn")
+	end)
+end
+
+if CONFIG.capture and origPrint then
+	step(function()
+		makeHook(origPrint, function(...)
+			pushCapture("print", ...)
+			return (REALS.print or origPrint)(...)
+		end, "print")
 	end)
 end
 
@@ -1472,13 +1499,14 @@ if CONFIG.namecall and ncMethod then
 				end
 			end
 			if CONFIG.trace then pushTrace(method, self) end
-			return box.old(self, ...)
+			return (REALS.namecall or box.old)(self, ...)
 		end)
 
 		if hookmm then
 			local ok, old = pcall(hookmm, Game, "__namecall", handler)
 			if ok and type(old) == "function" then
 				box.old = old
+				REALS.namecall = old
 				Nullify.restoreNamecall = function() pcall(hookmm, Game, "__namecall", old) end
 				Nullify.namecallHooked = true
 			else
@@ -1490,7 +1518,7 @@ if CONFIG.namecall and ncMethod then
 				local orig = rawget(mt, "__namecall")
 				if type(orig) == "function" then
 					box.old = orig
-					local w = makeHook(orig, handler)
+					local w = makeHook(orig, handler, "namecall")
 					if w then Nullify.namecallHooked = true end
 				end
 			end
@@ -1498,32 +1526,28 @@ if CONFIG.namecall and ncMethod then
 	end)
 end
 
-if CONFIG.cloakConnections and getconnections then
+if CONFIG.cloakConnections and origConns then
 	step(function()
-		local old
-		local w
-		w, old = makeHook(getconnections, function(signal)
-			local list = old(signal)
+		makeHook(origConns, function(signal)
+			local list = (REALS.getconnections or origConns)(signal)
 			local out = {}
+			if type(list) ~= "table" then return list end
 			for i = 1, #list do
 				if not Nullify.connections[list[i]] then out[#out + 1] = list[i] end
 			end
 			return out
-		end)
-		if w then REALS.getconnections = old end
+		end, "getconnections")
 
-		if getgc then
-			local old2
-			local w2
-			w2, old2 = makeHook(getgc, function(includeTables)
-				local list = old2(includeTables)
+		if origGc then
+			makeHook(origGc, function(includeTables)
+				local list = (REALS.getgc or origGc)(includeTables)
 				local out = {}
+				if type(list) ~= "table" then return list end
 				for i = 1, #list do
 					if not Nullify.closures[list[i]] then out[#out + 1] = list[i] end
 				end
 				return out
-			end)
-			if w2 then REALS.getgc = old2 end
+			end, "getgc")
 		end
 	end)
 end
@@ -1534,18 +1558,15 @@ if CONFIG.watchHttp then
 		local function hookHttp(fn)
 			if not fn or seen[fn] then return end
 			seen[fn] = true
-			local old
-			local w
-			w, old = makeHook(fn, function(url, ...)
+			makeHook(fn, function(url, ...)
 				if blocked(url) then
 					Nullify.detect("block", tostring(url))
 					return CONFIG.blockReturn
 				end
 				local hit = matches(url)
 				if hit then Nullify.detect("http", hit .. " -> " .. tostring(url)) end
-				return old(url, ...)
+				return fn(url, ...)
 			end)
-			return w
 		end
 		hookHttp(member(HttpService, "HttpGet"))
 		hookHttp(member(HttpService, "HttpGetAsync"))
@@ -1553,15 +1574,13 @@ if CONFIG.watchHttp then
 	end)
 end
 
-if CONFIG.watchRequire and renv.require then
+if CONFIG.watchRequire and origRequire then
 	step(function()
-		local old
-		local w
-		w, old = makeHook(renv.require, function(target)
+		makeHook(origRequire, function(target)
 			local label
 			if type(target) == "number" then label = "asset:" .. tostring(target)
 			elseif typeof(target) == "Instance" then label = target:GetFullName() end
-			local result = old(target)
+			local result = (REALS.require or origRequire)(target)
 			if label and type(result) == "table" then
 				local hits = {}
 				for _, k in ipairs({ "Init", "Start", "Run", "AntiCheat", "Detector", "Enable" }) do
@@ -1572,8 +1591,7 @@ if CONFIG.watchRequire and renv.require then
 				end
 			end
 			return result
-		end)
-		if w then REALS.require = old end
+		end, "require")
 	end)
 end
 
@@ -1588,6 +1606,10 @@ end
 if CONFIG.cloakEnvironments then
 	step(function() install(renv, "getfenv", "getfenv", origGetfenv, spoofGetfenv) end)
 	step(function() install(renv, "setfenv", "setfenv", origSetfenv, spoofSetfenv) end)
+end
+
+if spoofTraceback then
+	step(function() install(dbg, "traceback", "traceback", origTraceback, spoofTraceback) end)
 end
 
 if CONFIG.compat == "strict" then
