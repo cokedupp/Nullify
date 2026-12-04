@@ -1,6 +1,6 @@
 --!nocheck
 -- Nullify loader — integrity pin, disk cache, teleport re-injection
-local VERSION    = "1.6"
+local VERSION    = "1.7"
 local RAW        = "https://raw.githubusercontent.com/cokedupp/Nullify/main/nullify.lua"
 local MIRROR     = "https://cdn.jsdelivr.net/gh/cokedupp/Nullify@main/nullify.lua"
 local CONFIG_URL = ""
