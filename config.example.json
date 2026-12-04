@@ -19,5 +19,8 @@
   "blockReturn": "{}",
   "watchPatterns": ["AntiCheat", "AC_"],
   "lockInterval": 0.25,
+  "locks": [{ "path": "Humanoid.WalkSpeed", "value": 16 }],
+  "places": {
+    "0": { "profile": "full", "verbose": false }
   }
 }
