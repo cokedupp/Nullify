@@ -1,12 +1,12 @@
 --!nocheck
 --[[================================================================
-    Nullify  ·  v1.6  ·  core
+    Nullify  ·  v1.7  ·  core
     client-side anticheat cloaking
 
     Modules
       0. teardown        remove a previous instance, fully
       1. selftest        report which primitives exist, degrade
-      2. identity        default 2 (8 trips admin identity check)
+      2. identity        default 2 (8 is a tell for some detectors)
       3. globals         scrub executor API, snapshot for diffing
       4. debug cloak     spoof info / getinfo / get-setupvalue
       5. env cloak       spoof getfenv / setfenv
@@ -16,14 +16,17 @@
       9. blocklist       answer known anticheat URLs with a stub
      10. census          enumerate detector scripts
      11. kill / mute     disable a detector, cut its connections
-     12. compat         Admin preset, Kill blocker, newindex guard
+     12. strict          Kill blocker + newindex guard preset
      13. gui cloak       gethui + protectgui (elevates to 7 briefly)
      14. locks           respawn-safe property re-application, yieldable
-     15. diagnostics     dump, globalDiff
+     15. diagnostics     dump, globalDiff, failures
      16. watchdog        re-arm everything on a timer
+
+    Field writes go through setreadonly because executors lock
+    library tables. Failures are collected, not spammed.
 ================================================================]]
 
-local NUL_VERSION = "1.6"
+local NUL_VERSION = "1.7"
 
 local function pick(...)
 	for i = 1, select("#", ...) do
@@ -72,6 +75,7 @@ local CONFIG = {
 	blockUrls         = {},
 	blockReturn       = "{}",
 	compat            = "",
+	killFilter        = true,
 	lockInterval      = 0.25,
 	watchInterval     = 0.5,
 	verbose           = true,
@@ -101,6 +105,7 @@ Nullify.closures    = {}
 Nullify.connections = {}
 Nullify.locks       = {}
 Nullify.detections  = {}
+Nullify.failures    = {}
 Nullify.killed      = {}
 Nullify.installed   = false
 
@@ -108,6 +113,18 @@ local function count(t)
 	local n = 0
 	for _ in pairs(t) do n = n + 1 end
 	return n
+end
+
+-- one line per distinct failure, rest go to the dump
+local SEEN_FAIL = {}
+local function fail(where, err)
+	local key = tostring(where)
+	local line = key .. ": " .. tostring(err)
+	Nullify.failures[#Nullify.failures + 1] = line
+	if not SEEN_FAIL[key] then
+		SEEN_FAIL[key] = true
+		log("fail %s", line)
+	end
 end
 
 local function makeHook(original, replacement)
@@ -118,6 +135,7 @@ local function makeHook(original, replacement)
 	local ok, ret = pcall(hookfn, original, wrapped)
 	if not ok then
 		Nullify.hooks[wrapped] = nil
+		fail("hook", ret)
 		return nil
 	end
 	Nullify.restore[original] = ret or original
@@ -188,6 +206,7 @@ function Nullify.report()
 			place = tostring(game.PlaceId),
 			version = NUL_VERSION,
 			detections = Nullify.detections,
+			failures = Nullify.failures,
 		}),
 	})
 end
@@ -241,8 +260,6 @@ end
 Nullify.selftest()
 
 -- 2. identity ---------------------------------------------------
--- 8 is the executor default and the strongest identity, but Adonis
--- treats it as a tell. 2 matches a normal LocalScript.
 if CONFIG.identity and setid then
 	pcall(setid, CONFIG.identity)
 end
@@ -298,7 +315,8 @@ local function scrub(tbl)
 	for i = 1, #DENY do
 		local k = DENY[i]
 		if rawget(tbl, k) ~= nil then
-			pcall(function() tbl[k] = nil end)
+			local ok, err = pcall(function() tbl[k] = nil end)
+			if not ok then fail("scrub." .. k, err) end
 		end
 	end
 end
@@ -403,7 +421,7 @@ if CONFIG.metatableGuard and getrawmetatable then
 end
 
 -- 8. module watch -----------------------------------------------
-local PATTERNS = { "anti", "cheat", "guard", "detect", "secur", "protect", "hyperion", "exploit", "adonis" }
+local PATTERNS = { "anti", "cheat", "guard", "detect", "secur", "protect", "hyperion", "exploit" }
 
 local function matches(url)
 	url = string.lower(tostring(url))
@@ -465,7 +483,7 @@ end
 -- 10. census ----------------------------------------------------
 local CENSUS = {
 	"anti", "cheat", "guard", "detect", "secur", "protect", "hyperion",
-	"monitor", "sanity", "verif", "warn", "adonis",
+	"monitor", "sanity", "verif", "warn",
 }
 
 local function suspect(name)
@@ -579,16 +597,39 @@ function Nullify.watchScript(pattern, interval)
 	return handle
 end
 
--- 12. compat ----------------------------------------------------
--- Adonis' AE kicks through a table with a Kill method, and names its
--- detector scripts Core.Anti*. Blocking Kill stops the kick path.
+-- 12. strict ----------------------------------------------------
+-- Only hook Kill on tables that look like a detector, otherwise the
+-- game's own respawn logic gets swallowed. Filter can be turned off.
+local DETECTOR_KEYS = { "Kick", "Check", "Detect", "Init" }
+
+local function looksLikeDetector(fn, tbl)
+	if not CONFIG.killFilter then return true end
+	if origInfo then
+		local ok, src = pcall(origInfo, fn, "s")
+		if ok and type(src) == "string" then
+			local s = string.lower(src)
+			if string.find(s, "anti", 1, true)
+				or string.find(s, "cheat", 1, true)
+				or string.find(s, "detect", 1, true) then
+				return true
+			end
+		end
+	end
+	for _, k in ipairs(DETECTOR_KEYS) do
+		if type(rawget(tbl, k)) == "function" then return true end
+	end
+	return false
+end
+
 function Nullify.blockKill()
 	if not getgc then return 0 end
 	local seen, n = {}, 0
-	for _, v in ipairs(getgc(true)) do
+	local ok, pool = pcall(getgc, true)
+	if not ok or type(pool) ~= "table" then return 0 end
+	for _, v in ipairs(pool) do
 		if type(v) == "table" then
 			local kill = rawget(v, "Kill")
-			if type(kill) == "function" and not seen[kill] then
+			if type(kill) == "function" and not seen[kill] and looksLikeDetector(kill, v) then
 				seen[kill] = true
 				if makeHook(kill, function() end) then n = n + 1 end
 			end
@@ -597,25 +638,30 @@ function Nullify.blockKill()
 	return n
 end
 
--- __newindex passthrough, mirrors the published bypass
 function Nullify.guardNewIndex()
 	if not getrawmetatable then return false end
 	local ok, mt = pcall(getrawmetatable, Game)
-	if not ok or type(mt) ~= "table" or type(mt.__newindex) ~= "function" then return false end
-	local orig = mt.__newindex
+	if not ok or type(mt) ~= "table" then return false end
+	local orig = rawget(mt, "__newindex")
+	if type(orig) ~= "function" then return false end
+	local wasReadonly
+	if isreadonly then
+		local ok2, ro = pcall(isreadonly, mt)
+		if ok2 then wasReadonly = ro end
+	end
 	pcall(setreadonly, mt, false)
 	local w = makeHook(orig, function(t, k, v)
 		return orig(t, k, v)
 	end)
-	pcall(setreadonly, mt, true)
+	if w and wasReadonly ~= nil then pcall(setreadonly, mt, wasReadonly) end
 	return w ~= nil
 end
 
-function Nullify.adonis()
+function Nullify.strict()
 	if setid then pcall(setid, 2) end
 	local n = Nullify.blockKill()
 	Nullify.guardNewIndex()
-	Nullify.detect("compat", "adonis preset, blocked " .. n .. " Kill methods")
+	Nullify.detect("compat", "strict preset, blocked " .. n .. " Kill methods")
 end
 
 -- 13. gui cloak -------------------------------------------------
@@ -658,11 +704,9 @@ function Nullify.lockInstance(inst, props)
 	end
 end
 
--- stop fighting a property, e.g. when the server resets it every tick
 function Nullify.yield(path)
 	for i = #Nullify.locks, 1, -1 do
-		local spec = Nullify.locks[i]
-		if spec.path == path then table.remove(Nullify.locks, i) end
+		if Nullify.locks[i].path == path then table.remove(Nullify.locks, i) end
 	end
 end
 
@@ -694,7 +738,7 @@ end))
 function Nullify.guard(name, fn)
 	return function(...)
 		local ok, res = pcall(fn, ...)
-		if not ok then Nullify.detect("error", tostring(name) .. ": " .. tostring(res)) end
+		if not ok then fail(tostring(name), res) end
 		return res
 	end
 end
@@ -707,7 +751,9 @@ function Nullify.dump()
 		"place: " .. tostring(game.PlaceId) .. " job: " .. tostring(game.JobId),
 		"hooks: " .. tostring(count(Nullify.hooks)),
 		"detections: " .. tostring(#Nullify.detections),
+		"failures: " .. tostring(#Nullify.failures),
 	}
+	for _, f in ipairs(Nullify.failures) do table.insert(out, "  ! " .. f) end
 	local diff = Nullify.globalDiff()
 	table.insert(out, "globals added since boot: " .. tostring(#diff))
 	for _, k in ipairs(diff) do
@@ -741,7 +787,9 @@ local function install(tbl, field, original, spoof)
 	local rec = { hook = w, prev = member(tbl, field), field = false }
 	guard[tbl][field] = rec
 	if writable(tbl) then
-		rec.field = pcall(function() tbl[field] = w end)
+		local ok, err = pcall(function() tbl[field] = w end)
+		rec.field = ok
+		if not ok then fail("field." .. field, err) end
 	end
 	if not rec.field then
 		log("field %s locked, hook only", field)
@@ -756,8 +804,8 @@ install(dbg, "getupvalues", origGetUps, spoofGetUps)
 install(renv, "getfenv", origGetfenv, spoofGetfenv)
 install(renv, "setfenv", origSetfenv, spoofSetfenv)
 
-if CONFIG.compat == "adonis" then
-	Nullify.adonis()
+if CONFIG.compat == "strict" then
+	Nullify.strict()
 end
 
 -- 16. watchdog ---------------------------------------------------
@@ -769,7 +817,9 @@ track(RunService.Heartbeat:Connect(function()
 			if writable(tbl) then
 				for field, rec in pairs(fields) do
 					if tbl[field] ~= rec.hook then
-						rec.field = pcall(function() tbl[field] = rec.hook end)
+						local ok, err = pcall(function() tbl[field] = rec.hook end)
+						rec.field = ok
+						if not ok then fail("field." .. field, err) end
 					end
 				end
 			end
