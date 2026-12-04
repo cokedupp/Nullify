@@ -2,6 +2,10 @@
   "identity": 2,
   "profile": "standard"
   "killFilter": true,
+  "autoProfile": true, 
+  "namecall": true, 
+  "trace": false, 
+  "remotes": false
   "deferInstall": true,
   "verbose": true,
   "reportOnDetect": false,
