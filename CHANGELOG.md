@@ -1,4 +1,14 @@
 # Changelog
+## 2.0
+- Install is sliced one step per frame; a failing step costs a frame instead of blocking.
+  `deferInstall` turns it off
+- `blockKill` chunks over `getgc` with a yield every 400 objects
+- Spoofs take a no-pcall fast path. Only calls whose argument is one of our hooks pay for pcall
+- Watchdog reads fields only and touches `setreadonly` solely on drift
+- Added `verify()` (functional assertions), `bench()`, `status()`
+- `dump()` includes verify results
+- README rewritten around verification and profiles
+
 ## 1.9
 - Fixed: hooks called the pre-hook reference, which dispatches to the hook, so every hooked
   path recursed. In tail position (`return fn(...)`) that spins instead of erroring, which
