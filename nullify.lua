@@ -1,25 +1,24 @@
 --!nocheck
 --[[================================================================
-    Nullify  ·  v2.1
+    Nullify  ·  v2.2
 
     hookfunction redirects the closure, so a hook calls the ORIGINAL
     IT RETURNS. Tail-position recursion spins instead of erroring.
 
     Install is sliced one step per frame. Heavy scans yield. Spoofs
-    take a no-pcall fast path. Metamethod hooks use hookmetamethod
-    when present, raw metatable otherwise.
+    take a no-pcall fast path and shift numeric stack levels.
 
     Profiles
-      stealth   nothing at all, no identity change, no scrub
+      stealth   nothing at all
       clean     globals + identity + locks
-      standard  + debug/env/connection cloaks, module watch, kick capture
+      standard  + debug/env/connection cloaks, module watch, capture, kick log
       full      + Kill blocker + newindex guard
 
-    Kick capture: __namecall sees Kick and appends the reason to
-    nullify_kicks.log before the process dies.
+    Diagnostics are the point: kick reasons with tracebacks, output
+    capture, remote spy, connection audit, remote muting, GUI panel.
 ================================================================]]
 
-local NUL_VERSION = "2.1"
+local NUL_VERSION = "2.2"
 
 local function pick(...)
 	for i = 1, select("#", ...) do
@@ -39,6 +38,19 @@ local function writable(tbl)
 	if not tbl then return false end
 	if setreadonly then pcall(setreadonly, tbl, false) end
 	return true
+end
+
+local function same(a, b)
+	if type(a) == "number" and type(b) == "number" then
+		return math.abs(a - b) < 0.001
+	end
+	return a == b
+end
+
+local function trim(s, n)
+	s = tostring(s)
+	if #s > n then return s:sub(1, n) .. "..." end
+	return s
 end
 
 local hookfn   = pick(hookfunction, replaceclosure, hookfunc, detour_function)
@@ -66,8 +78,15 @@ local CONFIG = {
 	watchHttp         = true,
 	watchRequire      = true,
 	namecall          = true,
+	capture           = true,
+	captureFile       = false,
 	trace             = false,
+	spy               = false,
 	remotes           = false,
+	muteRemotes       = {},
+	blockKick         = false,
+	blockKickPatterns = { "report it to" },
+	exempt            = {},
 	newindexGuard     = false,
 	metatableGuard    = false,
 	useBlocklist      = false,
@@ -87,22 +106,22 @@ local PROFILES = {
 	stealth = {
 		identity = false, cleanGlobals = false, cloakDebug = false, cloakEnvironments = false,
 		cloakConnections = false, watchHttp = false, watchRequire = false, namecall = false,
-		compat = "", newindexGuard = false, metatableGuard = false,
+		capture = false, compat = "", newindexGuard = false, metatableGuard = false,
 	},
 	clean = {
 		cleanGlobals = true, cloakDebug = false, cloakEnvironments = false,
 		cloakConnections = false, watchHttp = false, watchRequire = false, namecall = false,
-		compat = "", newindexGuard = false, metatableGuard = false,
+		capture = false, compat = "", newindexGuard = false, metatableGuard = false,
 	},
 	standard = {
 		cleanGlobals = true, cloakDebug = true, cloakEnvironments = true,
 		cloakConnections = true, watchHttp = true, watchRequire = true, namecall = true,
-		compat = "", newindexGuard = false, metatableGuard = false,
+		capture = true, compat = "", newindexGuard = false, metatableGuard = false,
 	},
 	full = {
 		cleanGlobals = true, cloakDebug = true, cloakEnvironments = true,
 		cloakConnections = true, watchHttp = true, watchRequire = true, namecall = true,
-		compat = "strict", newindexGuard = true, metatableGuard = false,
+		capture = true, compat = "strict", newindexGuard = true, metatableGuard = false,
 	},
 }
 
@@ -193,7 +212,6 @@ function Nullify.mark()
 	}))
 end
 
--- climb one rung if the previous run on this place outlived 90s
 function Nullify.adapt()
 	local state = loadState()
 	if not state then return CONFIG.profile, "no state" end
@@ -203,6 +221,10 @@ function Nullify.adapt()
 	local nxt = LADDER[CONFIG.profile]
 	if not nxt then return CONFIG.profile, "already top" end
 	return nxt, ("%s survived %ds"):format(CONFIG.profile, age)
+end
+
+function Nullify.ladder()
+	return CONFIG.profile, LADDER[CONFIG.profile]
 end
 
 if BOOT.profile then
@@ -226,6 +248,11 @@ local function merge(tbl)
 			Nullify.locks[#Nullify.locks + 1] = spec
 		end
 	end
+	if type(tbl.exempt) == "table" then
+		for _, name in ipairs(tbl.exempt) do
+			CONFIG.exempt[#CONFIG.exempt + 1] = name
+		end
+	end
 end
 
 merge(BOOT)
@@ -234,7 +261,16 @@ if isfile and readfile and isfile("nullify_config.json") then
 	local ok, body = pcall(readfile, "nullify_config.json")
 	if ok and body then
 		local ok2, decoded = pcall(HttpService.JSONDecode, HttpService, body)
-		if ok2 then merge(decoded) end
+		if ok2 then
+			merge(decoded)
+			if type(decoded.places) == "table" then
+				local perPlace = decoded.places[tostring(game.PlaceId)]
+				if type(perPlace) == "table" then
+					merge(perPlace)
+					log("per-place config applied")
+				end
+			end
+		end
 	end
 end
 
@@ -261,8 +297,7 @@ end
 
 -- kick capture --------------------------------------------------
 function Nullify.kicks()
-	if not (isfile and readfile) then return "" end
-	if not isfile("nullify_kicks.log") then return "" end
+	if not (isfile and readfile and isfile("nullify_kicks.log")) then return "" end
 	local ok, body = pcall(readfile, "nullify_kicks.log")
 	return ok and body or ""
 end
@@ -271,16 +306,71 @@ function Nullify.clearKicks()
 	if writefile then pcall(writefile, "nullify_kicks.log", "") end
 end
 
+function Nullify.blockKick(on, patterns)
+	CONFIG.blockKick = on ~= false
+	if type(patterns) == "table" then CONFIG.blockKickPatterns = patterns end
+	return CONFIG.blockKick
+end
+
 local function recordKick(reason)
 	local text = tostring(reason)
-	Nullify.lastKick = { t = os.time(), reason = text }
-	local line = ("%s  place=%s  %s"):format(os.date("%Y-%m-%d %H:%M:%S"), tostring(game.PlaceId), text)
+	Nullify.lastKick = { t = os.time(), reason = text, trace = "" }
+	local okt, trace = pcall(debug.traceback, "", 2)
+	if okt and type(trace) == "string" then
+		Nullify.lastKick.trace = trace
+	end
+	local body = ("%s  place=%s  %s"):format(
+		os.date("%Y-%m-%d %H:%M:%S"), tostring(game.PlaceId), text)
+	if Nullify.lastKick.trace ~= "" then
+		body = body .. "\n" .. Nullify.lastKick.trace
+	end
 	Nullify.detect("kick", text)
 	if appendfile then
-		pcall(appendfile, "nullify_kicks.log", line .. "\n")
+		pcall(appendfile, "nullify_kicks.log", body .. "\n---\n")
 	elseif writefile then
-		pcall(writefile, "nullify_last_kick.txt", line)
+		pcall(writefile, "nullify_last_kick.txt", body)
 	end
+end
+
+-- output capture ------------------------------------------------
+local CAP_MAX = 300
+local CAP = { n = 0, buf = {} }
+
+local function pushCapture(kind, ...)
+	local parts = {}
+	for i = 1, math.min(select("#", ...), 6) do
+		parts[#parts + 1] = trim(select(i, ...), 200)
+	end
+	local n = CAP.n + 1
+	CAP.n = n
+	CAP.buf[(n - 1) % CAP_MAX + 1] = {
+		t = os.clock(),
+		k = kind,
+		m = table.concat(parts, " "),
+	}
+	if CONFIG.captureFile and appendfile then
+		pcall(appendfile, "nullify_output.log",
+			("%s %s %s\n"):format(os.date("%H:%M:%S"), kind, table.concat(parts, " ")))
+	end
+end
+
+function Nullify.capture(on)
+	CONFIG.capture = on ~= false
+	return CONFIG.capture
+end
+
+function Nullify.captured()
+	local out = {}
+	for i = 1, math.min(CAP.n, CAP_MAX) do
+		local e = CAP.buf[i]
+		if e then out[#out + 1] = string.format("%7.3f %-5s %s", e.t, e.k, e.m) end
+	end
+	return table.concat(out, "\n")
+end
+
+function Nullify.clearCaptured()
+	CAP.buf = {}
+	CAP.n = 0
 end
 
 -- trace ring ----------------------------------------------------
@@ -290,9 +380,8 @@ local TRACE = { n = 0, buf = {} }
 local function pushTrace(method, self)
 	local n = TRACE.n + 1
 	TRACE.n = n
-	local i = (n - 1) % TRACE_MAX + 1
 	local isInst = typeof(self) == "Instance"
-	TRACE.buf[i] = {
+	TRACE.buf[(n - 1) % TRACE_MAX + 1] = {
 		t = os.clock(),
 		m = method,
 		c = isInst and self.ClassName or "?",
@@ -309,11 +398,58 @@ function Nullify.traceDump()
 	local out = {}
 	for i = 1, math.min(TRACE.n, TRACE_MAX) do
 		local e = TRACE.buf[i]
-		if e then
-			out[#out + 1] = string.format("%7.3f  %-28s %s.%s", e.t, e.m, e.c, e.n)
-		end
+		if e then out[#out + 1] = string.format("%7.3f  %-28s %s.%s", e.t, e.m, e.c, e.n) end
 	end
 	return table.concat(out, "\n")
+end
+
+-- remote spy ----------------------------------------------------
+local SPY_MAX = 200
+local SPY = { n = 0, buf = {} }
+
+local function pushSpy(method, remote, ...)
+	local n = SPY.n + 1
+	SPY.n = n
+	local ok, name = pcall(function() return remote:GetFullName() end)
+	local parts = {}
+	for i = 1, math.min(select("#", ...), 4) do
+		parts[#parts + 1] = trim(select(i, ...), 60)
+	end
+	SPY.buf[(n - 1) % SPY_MAX + 1] = {
+		t = os.clock(),
+		m = method,
+		r = ok and name or tostring(remote),
+		a = table.concat(parts, ", "),
+	}
+end
+
+function Nullify.spy(on)
+	CONFIG.spy = on ~= false
+	return CONFIG.spy
+end
+
+function Nullify.spyDump()
+	local out = {}
+	for i = 1, math.min(SPY.n, SPY_MAX) do
+		local e = SPY.buf[i]
+		if e then out[#out + 1] = string.format("%7.3f %s %s(%s)", e.t, e.m, e.r, e.a) end
+	end
+	return table.concat(out, "\n")
+end
+
+function Nullify.clearSpy()
+	SPY.buf = {}
+	SPY.n = 0
+end
+
+function Nullify.muteRemote(patterns)
+	if type(patterns) == "string" then patterns = { patterns } end
+	if type(patterns) == "table" then CONFIG.muteRemotes = patterns end
+	return CONFIG.muteRemotes
+end
+
+function Nullify.exempt(name)
+	CONFIG.exempt[#CONFIG.exempt + 1] = tostring(name)
 end
 
 -- remote counter ------------------------------------------------
@@ -368,10 +504,13 @@ local PRIMITIVES = {
 	"hookfunction", "replaceclosure", "hookfunc", "hookmetamethod", "newcclosure",
 	"getnamecallmethod", "getrenv", "getgenv", "setthreadidentity", "getconnections",
 	"gethui", "getinstances", "getnilinstances", "request", "httpget", "setreadonly",
-	"getgc", "appendfile", "protectgui",
+	"getgc", "appendfile", "protectgui", "warn", "print",
 }
 
-local OPTIONAL = { protectgui = true, setreadonly = true, appendfile = true, hookmetamethod = true }
+local OPTIONAL = {
+	protectgui = true, setreadonly = true, appendfile = true, hookmetamethod = true,
+	warn = true, print = true,
+}
 
 function Nullify.selftest()
 	local report = {}
@@ -494,8 +633,10 @@ if CONFIG.cloakDebug and origInfo then
 				if ok then return res end
 				return "[C]"
 			end
+			if type(b) == "number" then return real(a, b + 1, c) end
 			return real(a, b, c)
 		end
+		if type(a) == "number" then return real(a + 1, b) end
 		local hooked = Nullify.hooks[a]
 		if hooked then
 			local ok, res = pcall(real, hooked, b)
@@ -517,6 +658,8 @@ if CONFIG.cloakDebug and origInfo then
 						return info
 					end
 				end
+			elseif type(target) == "number" then
+				target = target + 1
 			end
 			return real(target, ...)
 		end
@@ -572,12 +715,20 @@ if CONFIG.cloakEnvironments and origGetfenv then
 				local ok, res = pcall(real, hooked)
 				if ok then return res end
 			end
+			return real(f)
 		end
-		return real(f)
+		if type(f) == "number" then return real(f + 1) end
+		return real(1)
 	end
 	if origSetfenv then
 		spoofSetfenv = function(f, t)
-			if type(f) == "function" then f = Nullify.hooks[f] or f end
+			if type(f) == "function" then
+				f = Nullify.hooks[f] or f
+			elseif type(f) == "number" then
+				f = f + 1
+			else
+				f = 1
+			end
 			local ok, res = pcall(REALS.setfenv or origSetfenv, f, t)
 			if ok then return res end
 			return nil
@@ -628,6 +779,14 @@ local function suspect(name)
 	return nil
 end
 
+local function exempted(path)
+	local lo = string.lower(path)
+	for _, pat in ipairs(CONFIG.exempt) do
+		if string.find(lo, string.lower(pat), 1, true) then return true end
+	end
+	return false
+end
+
 function Nullify.census(includeNil)
 	local out = {}
 	local pool = {}
@@ -648,7 +807,10 @@ function Nullify.census(includeNil)
 			if not hit and inst.Parent then hit = suspect(inst.Parent.Name) end
 			if hit then
 				local okp, path = pcall(function() return inst:GetFullName() end)
-				out[#out + 1] = { instance = inst, hit = hit, path = okp and path or inst.Name }
+				path = okp and path or inst.Name
+				if not exempted(path) then
+					out[#out + 1] = { instance = inst, hit = hit, path = path }
+				end
 			end
 		end
 	end
@@ -728,7 +890,6 @@ function Nullify.watchScript(pattern, interval)
 end
 
 -- audit ----------------------------------------------------------
--- every connection on the hot signals, grouped by owning script
 function Nullify.audit()
 	local gc = REALS.getconnections or getconnections
 	if not gc then return {} end
@@ -833,6 +994,178 @@ function Nullify.strict()
 	Nullify.blockKill()
 end
 
+-- gui -----------------------------------------------------------
+function Nullify.gui()
+	if Nullify.frame and Nullify.frame.Parent then
+		Nullify.frame.Parent.Enabled = not Nullify.frame.Parent.Enabled
+		return Nullify.frame.Parent
+	end
+
+	local sg = Instance.new("ScreenGui")
+	sg.Name = "Nullify"
+	sg.ResetOnSpawn = false
+	sg.IgnoreGuiInset = true
+	sg.DisplayOrder = 999
+	sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+	local frame = Instance.new("Frame")
+	frame.Size = UDim2.fromOffset(310, 250)
+	frame.Position = UDim2.new(0, 20, 0, 90)
+	frame.BackgroundColor3 = Color3.fromRGB(16, 16, 18)
+	frame.BorderSizePixel = 0
+	frame.Active = true
+	frame.Parent = sg
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = Color3.fromRGB(56, 56, 62)
+	stroke.Parent = frame
+
+	local title = Instance.new("TextLabel")
+	title.Size = UDim2.new(1, -20, 0, 26)
+	title.Position = UDim2.fromOffset(10, 0)
+	title.BackgroundTransparency = 1
+	title.Text = "Nullify " .. NUL_VERSION .. "  " .. CONFIG.profile
+	title.TextColor3 = Color3.fromRGB(235, 235, 240)
+	title.Font = Enum.Font.GothamMedium
+	title.TextSize = 12
+	title.TextXAlignment = Enum.TextXAlignment.Left
+	title.Parent = frame
+
+	local status = Instance.new("TextLabel")
+	status.Size = UDim2.new(1, -20, 0, 30)
+	status.Position = UDim2.fromOffset(10, 26)
+	status.BackgroundTransparency = 1
+	status.Text = ""
+	status.TextColor3 = Color3.fromRGB(140, 200, 150)
+	status.Font = Enum.Font.Code
+	status.TextSize = 11
+	status.TextWrapped = true
+	status.TextXAlignment = Enum.TextXAlignment.Left
+	status.TextYAlignment = Enum.TextYAlignment.Top
+	status.Parent = frame
+
+	local output = Instance.new("TextLabel")
+	output.Size = UDim2.new(1, -20, 0, 118)
+	output.Position = UDim2.fromOffset(10, 58)
+	output.BackgroundColor3 = Color3.fromRGB(24, 24, 28)
+	output.BorderSizePixel = 0
+	output.Text = ""
+	output.TextColor3 = Color3.fromRGB(186, 186, 196)
+	output.Font = Enum.Font.Code
+	output.TextSize = 10
+	output.TextWrapped = true
+	output.TextXAlignment = Enum.TextXAlignment.Left
+	output.TextYAlignment = Enum.TextYAlignment.Top
+	output.Parent = frame
+
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, -20, 0, 24)
+	row.Position = UDim2.fromOffset(10, 182)
+	row.BackgroundTransparency = 1
+	row.Parent = frame
+
+	local layout = Instance.new("UIListLayout")
+	layout.FillDirection = Enum.FillDirection.Horizontal
+	layout.Padding = UDim.new(0, 4)
+	layout.Parent = row
+
+	local function button(text, fn)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.new(0, 55, 1, 0)
+		b.BackgroundColor3 = Color3.fromRGB(32, 32, 38)
+		b.BorderSizePixel = 0
+		b.Text = text
+		b.TextColor3 = Color3.fromRGB(222, 222, 230)
+		b.Font = Enum.Font.GothamMedium
+		b.TextSize = 11
+		b.Parent = row
+		b.MouseButton1Click:Connect(function()
+			local ok, res = pcall(fn)
+			if not ok then output.Text = tostring(res) end
+		end)
+	end
+
+	button("verify", function() output.Text = (Nullify.status()) end)
+	button("bench", function()
+		local r = Nullify.bench(20000)
+		output.Text = ("%.2f us/call over %d"):format(r.perCallUs, r.n)
+	end)
+	button("audit", function()
+		local lines = {}
+		for i, r in ipairs(Nullify.audit()) do
+			if i > 7 then break end
+			lines[#lines + 1] = ("%s %dx %s"):format(r.hit and "!" or " ", r.count, r.owner)
+		end
+		output.Text = table.concat(lines, "\n")
+	end)
+	button("kick", function()
+		local t = Nullify.lastKick
+		output.Text = t and (t.reason .. "\n" .. t.trace) or "no kick recorded"
+	end)
+	button("copy", function()
+		output.Text = Nullify.copy() and "copied" or "no clipboard"
+	end)
+
+	local bottom = Instance.new("TextLabel")
+	bottom.Size = UDim2.new(1, -20, 0, 32)
+	bottom.Position = UDim2.fromOffset(10, 210)
+	bottom.BackgroundTransparency = 1
+	bottom.Text = "uninstall"
+	bottom.TextColor3 = Color3.fromRGB(200, 130, 130)
+	bottom.Font = Enum.Font.GothamMedium
+	bottom.TextSize = 11
+	bottom.TextXAlignment = Enum.TextXAlignment.Left
+	bottom.Parent = frame
+	bottom.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 then
+			Nullify.uninstall()
+			sg.Enabled = false
+		end
+	end)
+
+	local dragging, dragStart, startPos
+	title.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 then
+			dragging = true
+			dragStart = input.Position
+			startPos = frame.Position
+		end
+	end)
+	title.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
+	end)
+	local uis = Game:GetService("UserInputService")
+	track(uis.InputChanged:Connect(function(input)
+		if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+			local d = input.Position - dragStart
+			frame.Position = UDim2.new(
+				startPos.X.Scale, startPos.X.Offset + d.X,
+				startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		end
+	end))
+
+	local last = 0
+	track(RunService.Heartbeat:Connect(function()
+		if os.clock() - last < 1 then return end
+		last = os.clock()
+		local line = Nullify.status()
+		status.Text = line
+		status.TextColor3 = line:find("broken:") and Color3.fromRGB(220, 150, 120)
+			or Color3.fromRGB(140, 200, 150)
+	end))
+
+	Nullify.frame = frame
+	Nullify.hide(sg)
+	return sg
+end
+
+function Nullify.rejoin()
+	local ts = Game:GetService("TeleportService")
+	if not pcall(function() ts:Teleport(game.PlaceId) end) then
+		pcall(function() ts:TeleportToPlaceInstance(game.PlaceId, game.JobId) end)
+	end
+end
+
 -- gui cloak -----------------------------------------------------
 function Nullify.hide(inst)
 	local prev = getid and getid() or nil
@@ -873,6 +1206,8 @@ function Nullify.lockInstance(inst, props)
 	end
 end
 
+Nullify.shield = Nullify.lockInstance
+
 function Nullify.yield(path)
 	for i = #Nullify.locks, 1, -1 do
 		if Nullify.locks[i].path == path then table.remove(Nullify.locks, i) end
@@ -885,13 +1220,13 @@ local function applyLocks()
 			local inst = resolve(spec.path)
 			if inst and inst.Parent then
 				pcall(function()
-					if inst.Value ~= spec.value then inst.Value = spec.value end
+					if not same(inst.Value, spec.value) then inst.Value = spec.value end
 				end)
 			end
 		elseif spec.inst and spec.inst.Parent then
 			for prop, value in pairs(spec.props) do
 				pcall(function()
-					if spec.inst[prop] ~= value then spec.inst[prop] = value end
+					if not same(spec.inst[prop], value) then spec.inst[prop] = value end
 				end)
 			end
 		end
@@ -937,6 +1272,12 @@ function Nullify.verify()
 		else
 			check("debug.source", false, "could not install test hook")
 		end
+	end
+
+	if CONFIG.cloakEnvironments then
+		local function probe() return getfenv(1) end
+		local okp, env = pcall(probe)
+		check("getfenv.level", okp and type(env) == "table", "getfenv(1) did not return a table")
 	end
 
 	if setid and getid then
@@ -1013,6 +1354,11 @@ function Nullify.dump()
 		table.insert(out, "kicks.log:")
 		for line in kicks:gmatch("[^\n]+") do table.insert(out, "  " .. line) end
 	end
+	local captured = Nullify.captured()
+	if captured ~= "" then
+		table.insert(out, "output:")
+		for line in captured:gmatch("[^\n]+") do table.insert(out, "  " .. line) end
+	end
 	local census = Nullify.census(true)
 	table.insert(out, "suspect scripts: " .. tostring(#census))
 	for _, hit in ipairs(census) do
@@ -1063,18 +1409,59 @@ if CONFIG.cleanGlobals then
 	end)
 end
 
+if CONFIG.capture then
+	step(function()
+		if renv.warn then
+			local w, old = makeHook(renv.warn, function(...)
+				pushCapture("warn", ...)
+				return old(...)
+			end)
+			if w then REALS.warn = old end
+		end
+		if renv.print then
+			local w2, old2 = makeHook(renv.print, function(...)
+				pushCapture("print", ...)
+				return old2(...)
+			end)
+			if w2 then REALS.print = old2 end
+		end
+	end)
+end
+
 if CONFIG.namecall and ncMethod then
 	step(function()
 		local box = {}
 		local handler = newcc(function(self, ...)
 			local method = ncMethod()
 			if method == "Kick" then
-				recordKick((select(1, ...)))
+				local reason = select(1, ...)
+				recordKick(reason)
+				if CONFIG.blockKick then
+					local text = string.lower(tostring(reason))
+					for _, pat in ipairs(CONFIG.blockKickPatterns) do
+						if string.find(text, string.lower(pat), 1, true) then
+							return
+						end
+					end
+				end
+			end
+			if method == "FireServer" or method == "InvokeServer" then
+				if CONFIG.spy then pushSpy(method, self, ...) end
+				if CONFIG.remotes then bumpRemote(self) end
+				if #CONFIG.muteRemotes > 0 then
+					local okn, name = pcall(function() return self.Name end)
+					if okn and name then
+						local lo = string.lower(name)
+						for _, pat in ipairs(CONFIG.muteRemotes) do
+							if string.find(lo, string.lower(pat), 1, true) then
+								Nullify.detect("mute", method .. " " .. name)
+								return
+							end
+						end
+					end
+				end
 			end
 			if CONFIG.trace then pushTrace(method, self) end
-			if CONFIG.remotes and (method == "FireServer" or method == "InvokeServer") then
-				bumpRemote(self)
-			end
 			return box.old(self, ...)
 		end)
 
