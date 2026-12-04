@@ -1,4 +1,15 @@
 # Changelog
+## 2.3
+- `safe()`: every hook body runs under pcall and calls the original on failure, so the game's own
+  pcall can never see a Nullify error. This is what the repeating 0x2 was
+- `trial(stepDelay)` / `trialReport()` / `clearTrial()`: installs one hook per step, logs each to
+  `nullify_trial.log`. The last line before a kick names the culprit
+- `Nullify.live` tracks installed hooks and is stamped into every kick record
+- Per-installer functions; `ORDER` drives both install and trial
+- `realGetfenv` / `realSetfenv` used before declaration
+- `guardNewIndex` captured its original in a closure param instead of a getter
+- `hookmetamethod` on the namecall path was unguarded
+
 ## 2.2.2
 - Hooks resolved their original through an upvalue bound in the same statement as the function
   literal. Replaced with a REALS table that makeHook writes *before* returning, and every hook
