@@ -1,4 +1,7 @@
 {
+  "identity": 2,
+  "compat": "strict",
+  "killFilter": true,
   "verbose": true,
   "reportOnDetect": false,
   "metatableGuard": false,
@@ -8,7 +11,6 @@
   "watchPatterns": ["AntiCheat", "AC_"],
   "lockInterval": 0.25,
   "locks": [
-    { "path": "Humanoid.WalkSpeed", "value": 16 },
-    { "path": "Humanoid.JumpPower", "value": 50 }
+    { "path": "Humanoid.WalkSpeed", "value": 16 }
   ]
 }
