@@ -1,4 +1,14 @@
 # Changelog
+## 2.2.2
+- Hooks resolved their original through an upvalue bound in the same statement as the function
+  literal. Replaced with a REALS table that makeHook writes *before* returning, and every hook
+  now reads `REALS.key or origX`. Six sites: warn, print, getconnections, getgc, require,
+  __newindex
+- `mute`, `audit`, `blockKill` use captured originals and type-check the connection list
+- `watchRequire` guards on the captured original, not the live `renv.require`
+- `connections.hook` and `getfenv.level` verify checks
+- Optional traceback cloak (`cloakTraceback`): shifts the level and strips Nullify frames
+
 ## 2.2.1
 - Six hooks captured their original with `local w, old = makeHook(fn, function() ... old(...) end)`.
   A local's scope starts after the whole statement, so `old` resolved to a nil global and every one
