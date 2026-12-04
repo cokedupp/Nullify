@@ -1,21 +1,25 @@
 --!nocheck
 --[[================================================================
-    Nullify  ·  v2.0
+    Nullify  ·  v2.1
 
     hookfunction redirects the closure, so a hook calls the ORIGINAL
-    IT RETURNS, never the pre-hook reference. Tail-position recursion
-    spins instead of erroring, which is why this matters.
+    IT RETURNS. Tail-position recursion spins instead of erroring.
 
-    Install is sliced one step per frame so no single frame blocks.
-    Heavy scans yield. Spoofs take a no-pcall fast path.
+    Install is sliced one step per frame. Heavy scans yield. Spoofs
+    take a no-pcall fast path. Metamethod hooks use hookmetamethod
+    when present, raw metatable otherwise.
 
     Profiles
-      clean     no hooks at all
-      standard  debug/env/connection cloaks + module watch
-      full      standard + Kill blocker + newindex guard
+      stealth   nothing at all, no identity change, no scrub
+      clean     globals + identity + locks
+      standard  + debug/env/connection cloaks, module watch, kick capture
+      full      + Kill blocker + newindex guard
+
+    Kick capture: __namecall sees Kick and appends the reason to
+    nullify_kicks.log before the process dies.
 ================================================================]]
 
-local NUL_VERSION = "2.0"
+local NUL_VERSION = "2.1"
 
 local function pick(...)
 	for i = 1, select("#", ...) do
@@ -37,12 +41,14 @@ local function writable(tbl)
 	return true
 end
 
-local hookfn = pick(hookfunction, replaceclosure, hookfunc, detour_function)
-local newcc  = pick(newcclosure) or function(f) return f end
-local genv   = pick(getgenv) and getgenv() or _G
-local renv   = pick(getrenv) and getrenv() or getfenv(0)
-local setid  = pick(setthreadidentity, set_thread_identity)
-local getid  = pick(getthreadidentity, get_thread_identity)
+local hookfn   = pick(hookfunction, replaceclosure, hookfunc, detour_function)
+local hookmm   = pick(hookmetamethod)
+local newcc    = pick(newcclosure) or function(f) return f end
+local ncMethod = pick(getnamecallmethod)
+local genv     = pick(getgenv) and getgenv() or _G
+local renv     = pick(getrenv) and getrenv() or getfenv(0)
+local setid    = pick(setthreadidentity, set_thread_identity)
+local getid    = pick(getthreadidentity, get_thread_identity)
 
 if genv.Nullify and genv.Nullify.installed and genv.Nullify.uninstall then
 	pcall(genv.Nullify.uninstall)
@@ -59,12 +65,16 @@ local CONFIG = {
 	cloakConnections  = true,
 	watchHttp         = true,
 	watchRequire      = true,
+	namecall          = true,
+	trace             = false,
+	remotes           = false,
 	newindexGuard     = false,
 	metatableGuard    = false,
 	useBlocklist      = false,
 	blockUrls         = {},
 	blockReturn       = "{}",
 	compat            = "",
+	autoProfile       = true,
 	deferInstall      = true,
 	rescanDelay       = 5,
 	lockInterval      = 0.25,
@@ -74,20 +84,25 @@ local CONFIG = {
 }
 
 local PROFILES = {
+	stealth = {
+		identity = false, cleanGlobals = false, cloakDebug = false, cloakEnvironments = false,
+		cloakConnections = false, watchHttp = false, watchRequire = false, namecall = false,
+		compat = "", newindexGuard = false, metatableGuard = false,
+	},
 	clean = {
-		cloakDebug = false, cloakEnvironments = false, cloakConnections = false,
-		watchHttp = false, watchRequire = false, compat = "",
-		newindexGuard = false, metatableGuard = false,
+		cleanGlobals = true, cloakDebug = false, cloakEnvironments = false,
+		cloakConnections = false, watchHttp = false, watchRequire = false, namecall = false,
+		compat = "", newindexGuard = false, metatableGuard = false,
 	},
 	standard = {
-		cloakDebug = true, cloakEnvironments = true, cloakConnections = true,
-		watchHttp = true, watchRequire = true, compat = "",
-		newindexGuard = false, metatableGuard = false,
+		cleanGlobals = true, cloakDebug = true, cloakEnvironments = true,
+		cloakConnections = true, watchHttp = true, watchRequire = true, namecall = true,
+		compat = "", newindexGuard = false, metatableGuard = false,
 	},
 	full = {
-		cloakDebug = true, cloakEnvironments = true, cloakConnections = true,
-		watchHttp = true, watchRequire = true, compat = "strict",
-		newindexGuard = true, metatableGuard = false,
+		cleanGlobals = true, cloakDebug = true, cloakEnvironments = true,
+		cloakConnections = true, watchHttp = true, watchRequire = true, namecall = true,
+		compat = "strict", newindexGuard = true, metatableGuard = false,
 	},
 }
 
@@ -116,6 +131,7 @@ Nullify.failures    = {}
 Nullify.killed      = {}
 Nullify.installed   = false
 Nullify.ready       = false
+Nullify.lastKick    = nil
 
 local function count(t)
 	local n = 0
@@ -133,7 +149,6 @@ local function fail(where, err)
 	end
 end
 
--- returns wrapper, trueOriginal. The hook calls the SECOND one.
 local function makeHook(original, replacement)
 	if not original or not hookfn then return nil, nil end
 	local wrapped = newcc(replacement)
@@ -154,7 +169,50 @@ local function track(conn)
 	return conn
 end
 
-CONFIG.profile = BOOT.profile or CONFIG.profile
+-- profile -------------------------------------------------------
+CONFIG.autoProfile = BOOT.autoProfile ~= false
+
+local STATE_FILE = "nullify_state.json"
+local LADDER = { clean = "standard", standard = "full" }
+
+local function loadState()
+	if not (isfile and readfile and isfile(STATE_FILE)) then return nil end
+	local ok, body = pcall(readfile, STATE_FILE)
+	if not ok or not body then return nil end
+	local ok2, decoded = pcall(HttpService.JSONDecode, HttpService, body)
+	if not ok2 or type(decoded) ~= "table" then return nil end
+	return decoded
+end
+
+function Nullify.mark()
+	if not writefile then return end
+	pcall(writefile, STATE_FILE, HttpService:JSONEncode({
+		profile = CONFIG.profile,
+		at = os.time(),
+		place = tostring(game.PlaceId),
+	}))
+end
+
+-- climb one rung if the previous run on this place outlived 90s
+function Nullify.adapt()
+	local state = loadState()
+	if not state then return CONFIG.profile, "no state" end
+	if tostring(state.place) ~= tostring(game.PlaceId) then return CONFIG.profile, "other place" end
+	local age = os.time() - (tonumber(state.at) or 0)
+	if age > 90 then return CONFIG.profile, "stale" end
+	local nxt = LADDER[CONFIG.profile]
+	if not nxt then return CONFIG.profile, "already top" end
+	return nxt, ("%s survived %ds"):format(CONFIG.profile, age)
+end
+
+if BOOT.profile then
+	CONFIG.profile = BOOT.profile
+elseif CONFIG.autoProfile then
+	local chosen, why = Nullify.adapt()
+	CONFIG.profile = chosen
+	log("auto profile %s (%s)", chosen, why)
+end
+
 local prof = PROFILES[CONFIG.profile] or PROFILES.standard
 for k, v in pairs(prof) do CONFIG[k] = v end
 
@@ -201,6 +259,79 @@ if BOOT.configUrl and BOOT.configUrl ~= "" then
 	end)
 end
 
+-- kick capture --------------------------------------------------
+function Nullify.kicks()
+	if not (isfile and readfile) then return "" end
+	if not isfile("nullify_kicks.log") then return "" end
+	local ok, body = pcall(readfile, "nullify_kicks.log")
+	return ok and body or ""
+end
+
+function Nullify.clearKicks()
+	if writefile then pcall(writefile, "nullify_kicks.log", "") end
+end
+
+local function recordKick(reason)
+	local text = tostring(reason)
+	Nullify.lastKick = { t = os.time(), reason = text }
+	local line = ("%s  place=%s  %s"):format(os.date("%Y-%m-%d %H:%M:%S"), tostring(game.PlaceId), text)
+	Nullify.detect("kick", text)
+	if appendfile then
+		pcall(appendfile, "nullify_kicks.log", line .. "\n")
+	elseif writefile then
+		pcall(writefile, "nullify_last_kick.txt", line)
+	end
+end
+
+-- trace ring ----------------------------------------------------
+local TRACE_MAX = 250
+local TRACE = { n = 0, buf = {} }
+
+local function pushTrace(method, self)
+	local n = TRACE.n + 1
+	TRACE.n = n
+	local i = (n - 1) % TRACE_MAX + 1
+	local isInst = typeof(self) == "Instance"
+	TRACE.buf[i] = {
+		t = os.clock(),
+		m = method,
+		c = isInst and self.ClassName or "?",
+		n = isInst and self.Name or "?",
+	}
+end
+
+function Nullify.trace(on)
+	CONFIG.trace = on ~= false
+	return CONFIG.trace
+end
+
+function Nullify.traceDump()
+	local out = {}
+	for i = 1, math.min(TRACE.n, TRACE_MAX) do
+		local e = TRACE.buf[i]
+		if e then
+			out[#out + 1] = string.format("%7.3f  %-28s %s.%s", e.t, e.m, e.c, e.n)
+		end
+	end
+	return table.concat(out, "\n")
+end
+
+-- remote counter ------------------------------------------------
+local REMOTES = {}
+
+local function bumpRemote(inst)
+	local ok, key = pcall(function() return inst:GetFullName() end)
+	key = ok and key or tostring(inst)
+	REMOTES[key] = (REMOTES[key] or 0) + 1
+end
+
+function Nullify.remotes()
+	local out = {}
+	for k, v in pairs(REMOTES) do out[#out + 1] = { name = k, count = v } end
+	table.sort(out, function(a, b) return a.count > b.count end)
+	return out
+end
+
 function Nullify.report()
 	local url = BOOT.reportUrl
 	if not url or url == "" then return end
@@ -217,6 +348,7 @@ function Nullify.report()
 			profile = CONFIG.profile,
 			detections = Nullify.detections,
 			failures = Nullify.failures,
+			lastKick = Nullify.lastKick,
 		}),
 	})
 end
@@ -231,13 +363,15 @@ function Nullify.detect(kind, detail)
 	if CONFIG.reportOnDetect then task.spawn(Nullify.report) end
 end
 
+-- selftest ------------------------------------------------------
 local PRIMITIVES = {
-	"hookfunction", "replaceclosure", "hookfunc", "newcclosure", "getrenv",
-	"getgenv", "setthreadidentity", "getconnections", "gethui", "getinstances",
-	"getnilinstances", "request", "httpget", "setreadonly", "getgc", "protectgui",
+	"hookfunction", "replaceclosure", "hookfunc", "hookmetamethod", "newcclosure",
+	"getnamecallmethod", "getrenv", "getgenv", "setthreadidentity", "getconnections",
+	"gethui", "getinstances", "getnilinstances", "request", "httpget", "setreadonly",
+	"getgc", "appendfile", "protectgui",
 }
 
-local OPTIONAL = { protectgui = true, setreadonly = true }
+local OPTIONAL = { protectgui = true, setreadonly = true, appendfile = true, hookmetamethod = true }
 
 function Nullify.selftest()
 	local report = {}
@@ -248,6 +382,8 @@ function Nullify.selftest()
 		elseif name == "request" then ok = pick(request, http_request) ~= nil
 		elseif name == "protectgui" then ok = pick(protectgui, syn and syn.protect_gui) ~= nil
 		elseif name == "httpget" then ok = member(HttpService, "HttpGet") ~= nil or member(Game, "HttpGet") ~= nil
+		elseif name == "getnamecallmethod" then ok = ncMethod ~= nil
+		elseif name == "hookmetamethod" then ok = hookmm ~= nil
 		else ok = _G[name] ~= nil or genv[name] ~= nil end
 		if ok then
 			report[#report + 1] = name .. "=ok"
@@ -262,6 +398,7 @@ function Nullify.selftest()
 		CONFIG.cloakDebug, CONFIG.cloakEnvironments, CONFIG.cloakConnections = false, false, false
 	end
 	if not pick(getrenv) then CONFIG.cloakDebug, CONFIG.cloakEnvironments = false, false end
+	if not ncMethod or (not hookmm and not getrawmetatable) then CONFIG.namecall = false end
 	log("profile=%s selftest: %s", CONFIG.profile, table.concat(report, " "))
 	return report
 end
@@ -276,7 +413,7 @@ end
 local DENY = {
 	"getgenv", "getrenv", "getreg", "getgc", "getinstances", "getnilinstances",
 	"getloadedmodules", "getrawmetatable", "setreadonly", "isreadonly",
-	"make_writeable", "hookfunction", "replaceclosure", "hookfunc",
+	"make_writeable", "hookfunction", "replaceclosure", "hookfunc", "hookmetamethod",
 	"newcclosure", "checkcaller", "getnamecallmethod", "getconnections",
 	"firesignal", "fireclickdetector", "firetouchinterest", "fireproximityprompt",
 	"identifyexecutor", "getexecutorname", "decompile", "getscriptbytecode",
@@ -348,7 +485,6 @@ local REALS = {}
 local spoofInfo, spoofGetinfo, spoofGetUp, spoofSetUp, spoofGetUps
 
 if CONFIG.cloakDebug and origInfo then
-	-- fast path: no pcall unless the argument is one of ours
 	spoofInfo = function(a, b, c)
 		local real = REALS.info or origInfo
 		if typeof(a) == "thread" then
@@ -591,8 +727,47 @@ function Nullify.watchScript(pattern, interval)
 	return handle
 end
 
+-- audit ----------------------------------------------------------
+-- every connection on the hot signals, grouped by owning script
+function Nullify.audit()
+	local gc = REALS.getconnections or getconnections
+	if not gc then return {} end
+	local map = {}
+	for _, name in ipairs(MUTE_SIGNALS) do
+		local ok, sig = pcall(signalFor, name)
+		if ok and sig then
+			local okc, conns = pcall(gc, sig)
+			if okc then
+				for i = 1, #conns do
+					local owner
+					pcall(function() owner = conns[i].Script end)
+					local key
+					if owner then
+						local okn, path = pcall(function() return owner:GetFullName() end)
+						key = okn and path or owner.Name
+					else
+						key = "(native)"
+					end
+					local rec = map[key]
+					if not rec then
+						rec = { owner = key, count = 0, signal = name, hit = suspect(owner and owner.Name or "") }
+						map[key] = rec
+					end
+					rec.count = rec.count + 1
+				end
+			end
+		end
+	end
+	local out = {}
+	for _, rec in pairs(map) do out[#out + 1] = rec end
+	table.sort(out, function(a, b)
+		if (a.hit ~= nil) ~= (b.hit ~= nil) then return a.hit ~= nil end
+		return a.count > b.count
+	end)
+	return out
+end
+
 -- strict --------------------------------------------------------
--- chunked: yields every 400 objects so a big gc can't block a frame
 function Nullify.blockKill()
 	if not getgc then return end
 	local gc = REALS.getgc or getgc
@@ -737,7 +912,6 @@ function Nullify.guard(name, fn)
 	end
 end
 
--- functional assertions, not presence checks
 function Nullify.verify()
 	local checks = {}
 	local function check(name, ok, detail)
@@ -769,7 +943,10 @@ function Nullify.verify()
 		check("identity", getid() == CONFIG.identity, "identity is " .. tostring(getid()))
 	end
 
-	check("hooks.live", count(Nullify.hooks) > 0, "no hooks installed")
+	local expect = CONFIG.namecall or CONFIG.cloakDebug or CONFIG.cloakConnections
+		or CONFIG.watchRequire or CONFIG.watchHttp
+	check("hooks.live", (not expect) or count(Nullify.hooks) > 0,
+		"no hooks installed, expected " .. tostring(expect))
 	return checks
 end
 
@@ -823,13 +1000,18 @@ function Nullify.dump()
 		"failures: " .. tostring(#Nullify.failures),
 	}
 	for _, f in ipairs(Nullify.failures) do table.insert(out, "  ! " .. f) end
+	for _, c in ipairs(Nullify.verify()) do
+		table.insert(out, "  " .. (c.ok and "+ " or "- ") .. c.name .. "  " .. tostring(c.detail))
+	end
 	local diff = Nullify.globalDiff()
 	table.insert(out, "globals added since boot: " .. tostring(#diff))
 	for _, k in ipairs(diff) do
 		table.insert(out, "  " .. k .. (DENY_SET[(k:gsub("^%a+%.", ""))] and "  [executor]" or ""))
 	end
-	for _, c in ipairs(Nullify.verify()) do
-		table.insert(out, "  " .. (c.ok and "+ " or "- ") .. c.name .. "  " .. tostring(c.detail))
+	local kicks = Nullify.kicks()
+	if kicks ~= "" then
+		table.insert(out, "kicks.log:")
+		for line in kicks:gmatch("[^\n]+") do table.insert(out, "  " .. line) end
 	end
 	local census = Nullify.census(true)
 	table.insert(out, "suspect scripts: " .. tostring(#census))
@@ -848,7 +1030,7 @@ function Nullify.copy()
 	return ok
 end
 
--- install, one step per frame ------------------------------------
+-- install -------------------------------------------------------
 local guard = {}
 
 local function install(tbl, field, key, original, spoof)
@@ -870,10 +1052,7 @@ local function install(tbl, field, key, original, spoof)
 end
 
 local STEPS = {}
-
-local function step(fn)
-	STEPS[#STEPS + 1] = fn
-end
+local function step(fn) STEPS[#STEPS + 1] = fn end
 
 if CONFIG.cleanGlobals then
 	step(function()
@@ -881,6 +1060,44 @@ if CONFIG.cleanGlobals then
 		task.delay(CONFIG.rescanDelay, function()
 			if CONFIG.cleanGlobals then scrubAll() end
 		end)
+	end)
+end
+
+if CONFIG.namecall and ncMethod then
+	step(function()
+		local box = {}
+		local handler = newcc(function(self, ...)
+			local method = ncMethod()
+			if method == "Kick" then
+				recordKick((select(1, ...)))
+			end
+			if CONFIG.trace then pushTrace(method, self) end
+			if CONFIG.remotes and (method == "FireServer" or method == "InvokeServer") then
+				bumpRemote(self)
+			end
+			return box.old(self, ...)
+		end)
+
+		if hookmm then
+			local ok, old = pcall(hookmm, Game, "__namecall", handler)
+			if ok and type(old) == "function" then
+				box.old = old
+				Nullify.restoreNamecall = function() pcall(hookmm, Game, "__namecall", old) end
+				Nullify.namecallHooked = true
+			else
+				fail("namecall", old)
+			end
+		elseif getrawmetatable then
+			local ok, mt = pcall(getrawmetatable, Game)
+			if ok and type(mt) == "table" then
+				local orig = rawget(mt, "__namecall")
+				if type(orig) == "function" then
+					box.old = orig
+					local w = makeHook(orig, handler)
+					if w then Nullify.namecallHooked = true end
+				end
+			end
+		end
 	end)
 end
 
@@ -974,23 +1191,17 @@ end
 Nullify.installed = true
 
 task.spawn(function()
-	if CONFIG.deferInstall then
-		for i = 1, #STEPS do
-			local ok, err = pcall(STEPS[i])
-			if not ok then fail("step." .. i, err) end
-			task.wait()
-		end
-	else
-		for i = 1, #STEPS do
-			local ok, err = pcall(STEPS[i])
-			if not ok then fail("step." .. i, err) end
-		end
+	for i = 1, #STEPS do
+		local ok, err = pcall(STEPS[i])
+		if not ok then fail("step." .. i, err) end
+		if CONFIG.deferInstall then task.wait() end
 	end
 	Nullify.ready = true
+	Nullify.mark()
 	log("armed v%s profile=%s steps=%d", NUL_VERSION, CONFIG.profile, #STEPS)
 end)
 
--- watchdog: reads fields only, touches the executor on drift ------
+-- watchdog ------------------------------------------------------
 track(RunService.Heartbeat:Connect(function()
 	for tbl, fields in pairs(guard) do
 		for field, rec in pairs(fields) do
@@ -1015,7 +1226,8 @@ end))
 task.spawn(function()
 	while Nullify.installed do
 		pcall(applyLocks)
-		task.wait(CONFIG.lockInterval)
+		pcall(Nullify.mark)
+		task.wait(5)
 	end
 end)
 
@@ -1025,6 +1237,7 @@ end
 
 function Nullify.uninstall()
 	Nullify.installed = false
+	if Nullify.restoreNamecall then pcall(Nullify.restoreNamecall) end
 	for tbl, fields in pairs(guard) do
 		pcall(setreadonly, tbl, false)
 		for field, rec in pairs(fields) do
