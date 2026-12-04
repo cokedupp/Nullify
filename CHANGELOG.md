@@ -1,4 +1,15 @@
 # Changelog
+## 1.8
+- Fixed: `_G` scrub also removed `require` and `loadstring` from the global env, which broke
+  the game's own client loader. Only `_G` and `shared` are scrubbed now, once, plus one
+  rescan at `rescanDelay`
+- Fixed: `blockKill` matched any table with an `Init`/`Check`/`Detect` method and hooked
+  hundreds of unrelated functions. Now requires a `Kick` sibling or an anti/cheat/detect source
+- Fixed: spoofs threw on odd argument shapes. All spoofs are pcall'd with fallbacks
+- Added `profile` (`clean` / `standard` / `full`). `clean` hooks nothing
+- `newindexGuard` off by default and only applied in `full`
+- Scrub no longer runs every frame
+
 ## 1.7
 - `blockKill` now only hooks tables that look like a detector (source contains anti/cheat/detect,
   or the table carries Kick/Check/Detect/Init). Previously every table with a Kill method was
