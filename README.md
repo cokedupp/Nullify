@@ -42,7 +42,39 @@ Nullify.copy()
 ```
 
 Full report to clipboard: checks, failures, hooks, globals added since boot, detector scripts.
+## Kick log
 
+When the game kicks you, Nullify writes the reason to `nullify_kicks.log` with a timestamp before
+the process dies. On the next join:
+
+```lua
+print(Nullify.kicks())
+```
+
+That is the fastest way to learn which check fired. Clear it with `Nullify.clearKicks()`.
+
+## Audit and trace
+
+```lua
+for _, row in ipairs(Nullify.audit()) do
+    print(row.hit and "!" or " ", row.count, row.signal, row.owner)
+end
+```
+
+Every connection on the hot signals, grouped by the script that owns it, suspicious ones first.
+
+```lua
+Nullify.trace(true)
+-- reproduce
+print(Nullify.traceDump())
+```
+
+250-entry ring buffer of namecall methods. Expensive; turn it off when done.
+
+## Adaptive profiles
+
+A run that survives 90 seconds promotes the next one a rung: `clean` → `standard` → `full`.
+State lives in `nullify_state.json`, per place. `autoProfile = false` pins the profile.
 ## Profiles
 
 Start at `clean`, climb only as far as you need.
