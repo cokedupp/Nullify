@@ -1,4 +1,13 @@
 # Changelog
+## 2.2.1
+- Six hooks captured their original with `local w, old = makeHook(fn, function() ... old(...) end)`.
+  A local's scope starts after the whole statement, so `old` resolved to a nil global and every one
+  of those hooks threw on first call. `warn` and `print` were among them, so `log()` and any
+  `print()` died with "attempt to call a nil value". All six now declare `old` on its own line
+  first: `warn`, `print`, `getconnections`, `getgc`, `require`, `__newindex`
+- `verify()` asserts `warn` and `print` are callable when capture is on, so a repeat of this
+  fails a check instead of looking healthy
+
 ## 2.2
 - `debug.info`, `debug.getinfo`, `getfenv` and `setfenv` did not shift stack levels. The wrapper
   adds a frame, so `getfenv(1)` handed back Nullify's own environment and `debug.info(1, …)`
