@@ -1,4 +1,14 @@
 # Changelog
+## 1.9
+- Fixed: hooks called the pre-hook reference, which dispatches to the hook, so every hooked
+  path recursed. In tail position (`return fn(...)`) that spins instead of erroring, which
+  froze the game on the first HttpGet or require. `makeHook` now returns `(wrapper, original)`
+  and every call site uses the original
+- Fixed: `mute` went through the filtered `getconnections`, so a script's own connections
+  were never visible to it
+- `census` uses the unfiltered `getinstances`
+- `blockKill` uses the true `debug.info`
+
 ## 1.8
 - Fixed: `_G` scrub also removed `require` and `loadstring` from the global env, which broke
   the game's own client loader. Only `_G` and `shared` are scrubbed now, once, plus one
