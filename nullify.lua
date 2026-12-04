@@ -1,9 +1,10 @@
 --!nocheck
 --[[================================================================
-    Nullify  ·  v2.2
+    Nullify  ·  v2.2.1
 
     hookfunction redirects the closure, so a hook calls the ORIGINAL
-    IT RETURNS. Tail-position recursion spins instead of erroring.
+    IT RETURNS. That original must be a local declared BEFORE the
+    hook function literal, or it resolves to a nil global.
 
     Install is sliced one step per frame. Heavy scans yield. Spoofs
     take a no-pcall fast path and shift numeric stack levels.
@@ -13,12 +14,9 @@
       clean     globals + identity + locks
       standard  + debug/env/connection cloaks, module watch, capture, kick log
       full      + Kill blocker + newindex guard
-
-    Diagnostics are the point: kick reasons with tracebacks, output
-    capture, remote spy, connection audit, remote muting, GUI panel.
 ================================================================]]
 
-local NUL_VERSION = "2.2"
+local NUL_VERSION = "2.2.1"
 
 local function pick(...)
 	for i = 1, select("#", ...) do
@@ -981,7 +979,9 @@ function Nullify.guardNewIndex()
 		if ok2 then wasReadonly = ro end
 	end
 	pcall(setreadonly, mt, false)
-	local w, old = makeHook(orig, function(t, k, v)
+	local old
+	local w
+	w, old = makeHook(orig, function(t, k, v)
 		return old(t, k, v)
 	end)
 	if w and wasReadonly ~= nil then pcall(setreadonly, mt, wasReadonly) end
@@ -1280,6 +1280,12 @@ function Nullify.verify()
 		check("getfenv.level", okp and type(env) == "table", "getfenv(1) did not return a table")
 	end
 
+	if CONFIG.capture then
+		local okw = pcall(warn, "")
+		local okp = pcall(print, "")
+		check("capture.hooks", okw and okp, "warn or print hook threw")
+	end
+
 	if setid and getid then
 		check("identity", getid() == CONFIG.identity, "identity is " .. tostring(getid()))
 	end
@@ -1412,18 +1418,22 @@ end
 if CONFIG.capture then
 	step(function()
 		if renv.warn then
-			local w, old = makeHook(renv.warn, function(...)
+			local old
+			local w
+			w, old = makeHook(renv.warn, function(...)
 				pushCapture("warn", ...)
 				return old(...)
 			end)
 			if w then REALS.warn = old end
 		end
 		if renv.print then
-			local w2, old2 = makeHook(renv.print, function(...)
+			local old
+			local w
+			w, old = makeHook(renv.print, function(...)
 				pushCapture("print", ...)
-				return old2(...)
+				return old(...)
 			end)
-			if w2 then REALS.print = old2 end
+			if w then REALS.print = old end
 		end
 	end)
 end
@@ -1490,7 +1500,9 @@ end
 
 if CONFIG.cloakConnections and getconnections then
 	step(function()
-		local w, old = makeHook(getconnections, function(signal)
+		local old
+		local w
+		w, old = makeHook(getconnections, function(signal)
 			local list = old(signal)
 			local out = {}
 			for i = 1, #list do
@@ -1501,7 +1513,9 @@ if CONFIG.cloakConnections and getconnections then
 		if w then REALS.getconnections = old end
 
 		if getgc then
-			local w2, old2 = makeHook(getgc, function(includeTables)
+			local old2
+			local w2
+			w2, old2 = makeHook(getgc, function(includeTables)
 				local list = old2(includeTables)
 				local out = {}
 				for i = 1, #list do
@@ -1520,15 +1534,18 @@ if CONFIG.watchHttp then
 		local function hookHttp(fn)
 			if not fn or seen[fn] then return end
 			seen[fn] = true
-			makeHook(fn, function(url, ...)
+			local old
+			local w
+			w, old = makeHook(fn, function(url, ...)
 				if blocked(url) then
 					Nullify.detect("block", tostring(url))
 					return CONFIG.blockReturn
 				end
 				local hit = matches(url)
 				if hit then Nullify.detect("http", hit .. " -> " .. tostring(url)) end
-				return fn(url, ...)
+				return old(url, ...)
 			end)
+			return w
 		end
 		hookHttp(member(HttpService, "HttpGet"))
 		hookHttp(member(HttpService, "HttpGetAsync"))
@@ -1538,7 +1555,9 @@ end
 
 if CONFIG.watchRequire and renv.require then
 	step(function()
-		local w, old = makeHook(renv.require, function(target)
+		local old
+		local w
+		w, old = makeHook(renv.require, function(target)
 			local label
 			if type(target) == "number" then label = "asset:" .. tostring(target)
 			elseif typeof(target) == "Instance" then label = target:GetFullName() end
