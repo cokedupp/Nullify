@@ -1,22 +1,25 @@
 --!nocheck
 --[[================================================================
-    Nullify  ·  v2.2.2
+    Nullify  ·  v2.3
 
-    Rules this file follows, learned the hard way:
-      1. hookfunction redirects the closure. A hook must call the
-         ORIGINAL, which makeHook stashes in REALS before returning.
-      2. Hooks read `REALS.key or origX`, never a bare upvalue that
-         might not be bound yet.
-      3. Never call anything without a fallback in a hot path.
+    Rules:
+      1. A hook never propagates an error. safe() pcalls the body and
+         calls the ORIGINAL on failure.
+      2. hookfunction redirects the closure, so the original lives in
+         REALS, written by makeHook before it returns.
+      3. Nothing hot runs unguarded.
 
     Profiles
-      stealth   nothing at all
+      stealth   nothing
       clean     globals + identity + locks
-      standard  + debug/env/connection cloaks, module watch, capture, kick log
+      standard  + debug/env/connection cloaks, module watch, capture
       full      + Kill blocker + newindex guard
+
+    Trial: Nullify.trial() installs one hook per step and logs it.
+    The last line of nullify_trial.log after a kick names the culprit.
 ================================================================]]
 
-local NUL_VERSION = "2.2.2"
+local NUL_VERSION = "2.3"
 
 local function pick(...)
 	for i = 1, select("#", ...) do
@@ -49,6 +52,20 @@ local function trim(s, n)
 	s = tostring(s)
 	if #s > n then return s:sub(1, n) .. "..." end
 	return s
+end
+
+-- body runs under pcall; on failure the original runs instead
+local function safe(body, getOriginal)
+	return function(...)
+		local ok, res = pcall(body, ...)
+		if ok then return res end
+		local original = getOriginal()
+		if original then
+			local ok2, res2 = pcall(original, ...)
+			if ok2 then return res2 end
+		end
+		return nil
+	end
 end
 
 local hookfn   = pick(hookfunction, replaceclosure, hookfunc, detour_function)
@@ -147,11 +164,11 @@ Nullify.locks       = {}
 Nullify.detections  = {}
 Nullify.failures    = {}
 Nullify.killed      = {}
+Nullify.live        = {}
 Nullify.installed   = false
 Nullify.ready       = false
 Nullify.lastKick    = nil
 
--- every hook's true original lives here, written by makeHook
 local REALS = {}
 
 local function count(t)
@@ -170,7 +187,6 @@ local function fail(where, err)
 	end
 end
 
--- returns wrapper, original. Writes the original to REALS[key] first.
 local function makeHook(original, replacement, key)
 	if not original or not hookfn then return nil, nil end
 	local wrapped = newcc(replacement)
@@ -203,6 +219,7 @@ local origGc       = pick(getgc)
 CONFIG.autoProfile = BOOT.autoProfile ~= false
 
 local STATE_FILE = "nullify_state.json"
+local TRIAL_FILE = "nullify_trial.log"
 local LADDER = { clean = "standard", standard = "full" }
 
 local function loadState()
@@ -306,6 +323,27 @@ if BOOT.configUrl and BOOT.configUrl ~= "" then
 	end)
 end
 
+-- trial log -----------------------------------------------------
+local function note(text)
+	local line = ("%s  place=%s  %s"):format(
+		os.date("%Y-%m-%d %H:%M:%S"), tostring(game.PlaceId), text)
+	if appendfile then
+		pcall(appendfile, TRIAL_FILE, line .. "\n")
+	elseif writefile then
+		pcall(writefile, TRIAL_FILE, line)
+	end
+end
+
+function Nullify.trialReport()
+	if not (isfile and readfile and isfile(TRIAL_FILE)) then return "no trial log" end
+	local ok, body = pcall(readfile, TRIAL_FILE)
+	return ok and body or "unreadable"
+end
+
+function Nullify.clearTrial()
+	if writefile then pcall(writefile, TRIAL_FILE, "") end
+end
+
 -- kick capture --------------------------------------------------
 function Nullify.kicks()
 	if not (isfile and readfile and isfile("nullify_kicks.log")) then return "" end
@@ -323,15 +361,22 @@ function Nullify.blockKick(on, patterns)
 	return CONFIG.blockKick
 end
 
+local function liveList()
+	local keys = {}
+	for k in pairs(Nullify.live) do keys[#keys + 1] = k end
+	table.sort(keys)
+	return table.concat(keys, ",")
+end
+
 local function recordKick(reason)
 	local text = tostring(reason)
-	Nullify.lastKick = { t = os.time(), reason = text, trace = "" }
+	Nullify.lastKick = { t = os.time(), reason = text, trace = "", live = liveList() }
 	local okt, trace = pcall(debug.traceback, "", 2)
 	if okt and type(trace) == "string" then
 		Nullify.lastKick.trace = trace
 	end
-	local body = ("%s  place=%s  %s"):format(
-		os.date("%Y-%m-%d %H:%M:%S"), tostring(game.PlaceId), text)
+	local body = ("%s  place=%s  live=[%s]  %s"):format(
+		os.date("%Y-%m-%d %H:%M:%S"), tostring(game.PlaceId), Nullify.lastKick.live, text)
 	if Nullify.lastKick.trace ~= "" then
 		body = body .. "\n" .. Nullify.lastKick.trace
 	end
@@ -493,6 +538,7 @@ function Nullify.report()
 			place = tostring(game.PlaceId),
 			version = NUL_VERSION,
 			profile = CONFIG.profile,
+			live = liveList(),
 			detections = Nullify.detections,
 			failures = Nullify.failures,
 			lastKick = Nullify.lastKick,
@@ -630,43 +676,49 @@ local origGetinfo = dbg and dbg.getinfo
 local origGetUp   = dbg and dbg.getupvalue
 local origSetUp   = dbg and dbg.setupvalue
 local origGetUps  = dbg and dbg.getupvalues
+local origTraceback = dbg and dbg.traceback
 
-local spoofInfo, spoofGetinfo, spoofGetUp, spoofSetUp, spoofGetUps
+local rawInfo, rawGetinfo, rawGetUp, rawSetUp, rawGetUps, rawTraceback
+
+local function realInfo() return REALS.info or origInfo end
+local function realGetinfo() return REALS.getinfo or origGetinfo end
+local function realGetUp() return REALS.getupvalue or origGetUp end
+local function realSetUp() return REALS.setupvalue or origSetUp end
+local function realGetUps() return REALS.getupvalues or origGetUps end
+local function realGetfenv() return REALS.getfenv or origGetfenv end
+local function realSetfenv() return REALS.setfenv or origSetfenv end
+local function realWarn() return REALS.warn or origWarn end
+local function realPrint() return REALS.print or origPrint end
+local function realRequire() return REALS.require or origRequire end
+local function realConns() return REALS.getconnections or origConns end
+local function realGc() return REALS.getgc or origGc end
 
 if CONFIG.cloakDebug and origInfo then
-	spoofInfo = function(a, b, c)
-		local real = REALS.info or origInfo
+	rawInfo = function(a, b, c)
+		local real = realInfo()
 		if typeof(a) == "thread" then
 			local hooked = Nullify.hooks[b]
-			if hooked then
-				local ok, res = pcall(real, a, hooked, c)
-				if ok then return res end
-				return "[C]"
-			end
+			if hooked then return real(a, hooked, c) end
 			if type(b) == "number" then return real(a, b + 1, c) end
 			return real(a, b, c)
 		end
 		if type(a) == "number" then return real(a + 1, b) end
 		local hooked = Nullify.hooks[a]
-		if hooked then
-			local ok, res = pcall(real, hooked, b)
-			if ok then return res end
-			return "[C]"
-		end
-		return real(a, b)
+		if hooked then return real(hooked, b) end
+		local res = real(a, b)
+		if res == nil and b == "s" then return "[C]" end
+		return res
 	end
 
 	if origGetinfo then
-		spoofGetinfo = function(target, ...)
-			local real = REALS.getinfo or origGetinfo
+		rawGetinfo = function(target, ...)
+			local real = realGetinfo()
 			if type(target) == "function" then
 				local hooked = Nullify.hooks[target]
 				if hooked then
-					local ok, info = pcall(real, hooked, ...)
-					if ok and type(info) == "table" then
-						info.func = hooked
-						return info
-					end
+					local info = real(hooked, ...)
+					if type(info) == "table" then info.func = hooked end
+					return info
 				end
 			elseif type(target) == "number" then
 				target = target + 1
@@ -675,38 +727,32 @@ if CONFIG.cloakDebug and origInfo then
 		end
 	end
 
-	spoofGetUp = function(f, i)
-		local real = REALS.getupvalue or origGetUp
+	rawGetUp = function(f, i)
 		local hooked = Nullify.hooks[f]
-		if hooked then
-			local ok, res = pcall(real, hooked, i)
-			if ok then return res end
-			return nil
-		end
-		return real(f, i)
+		return realGetUp()(hooked or f, i)
 	end
 
-	spoofSetUp = function(f, i, v)
-		local real = REALS.setupvalue or origSetUp
+	rawSetUp = function(f, i, v)
 		local hooked = Nullify.hooks[f]
-		if hooked then
-			local ok, res = pcall(real, hooked, i, v)
-			if ok then return res end
-			return nil
-		end
-		return real(f, i, v)
+		return realSetUp()(hooked or f, i, v)
 	end
 
 	if origGetUps then
-		spoofGetUps = function(f)
-			local real = REALS.getupvalues or origGetUps
+		rawGetUps = function(f)
 			local hooked = Nullify.hooks[f]
-			if hooked then
-				local ok, res = pcall(real, hooked)
-				if ok then return res end
-				return nil
+			return realGetUps()(hooked or f)
+		end
+	end
+
+	if CONFIG.cloakTraceback and origTraceback then
+		rawTraceback = function(msg, level)
+			local res = (REALS.traceback or origTraceback)(msg, (tonumber(level) or 1) + 1)
+			if type(res) ~= "string" then return res end
+			local kept = {}
+			for line in res:gmatch("[^\n]+") do
+				if not line:find("=nullify:", 1, true) then kept[#kept + 1] = line end
 			end
-			return real(f)
+			return table.concat(kept, "\n")
 		end
 	end
 end
@@ -714,24 +760,21 @@ end
 -- env cloak -----------------------------------------------------
 local origGetfenv = renv.getfenv
 local origSetfenv = renv.setfenv
-local spoofGetfenv, spoofSetfenv
+local rawGetfenv, rawSetfenv
 
 if CONFIG.cloakEnvironments and origGetfenv then
-	spoofGetfenv = function(f)
-		local real = REALS.getfenv or origGetfenv
+	rawGetfenv = function(f)
+		local real = realGetfenv()
 		if type(f) == "function" then
 			local hooked = Nullify.hooks[f]
-			if hooked then
-				local ok, res = pcall(real, hooked)
-				if ok then return res end
-			end
+			if hooked then return real(hooked) end
 			return real(f)
 		end
 		if type(f) == "number" then return real(f + 1) end
 		return real(1)
 	end
 	if origSetfenv then
-		spoofSetfenv = function(f, t)
+		rawSetfenv = function(f, t)
 			if type(f) == "function" then
 				f = Nullify.hooks[f] or f
 			elseif type(f) == "number" then
@@ -739,27 +782,8 @@ if CONFIG.cloakEnvironments and origGetfenv then
 			else
 				f = 1
 			end
-			local ok, res = pcall(REALS.setfenv or origSetfenv, f, t)
-			if ok then return res end
-			return nil
+			return realSetfenv()(f, t)
 		end
-	end
-end
-
--- optional traceback cloak --------------------------------------
-local origTraceback = dbg and dbg.traceback
-local spoofTraceback
-
-if CONFIG.cloakTraceback and origTraceback then
-	spoofTraceback = function(msg, level)
-		local real = REALS.traceback or origTraceback
-		local ok, res = pcall(real, msg, (tonumber(level) or 1) + 1)
-		if not ok or type(res) ~= "string" then return res end
-		local kept = {}
-		for line in res:gmatch("[^\n]+") do
-			if not line:find("=nullify:", 1, true) then kept[#kept + 1] = line end
-		end
-		return table.concat(kept, "\n")
 	end
 end
 
@@ -862,7 +886,7 @@ end
 
 function Nullify.mute(inst)
 	if typeof(inst) ~= "Instance" or not origConns then return 0 end
-	local gc = REALS.getconnections or origConns
+	local gc = realConns()
 	local n = 0
 	for _, name in ipairs(MUTE_SIGNALS) do
 		local ok, sig = pcall(signalFor, name)
@@ -918,7 +942,7 @@ end
 
 -- audit ----------------------------------------------------------
 function Nullify.audit()
-	local gc = REALS.getconnections or origConns
+	local gc = realConns()
 	if not gc then return {} end
 	local map = {}
 	for _, name in ipairs(MUTE_SIGNALS) do
@@ -958,8 +982,7 @@ end
 -- strict --------------------------------------------------------
 function Nullify.blockKill()
 	if not origGc then return end
-	local gc = REALS.getgc or origGc
-	local info = REALS.info or origInfo
+	local gc = realGc()
 	local seen = {}
 	local hits = 0
 
@@ -975,8 +998,8 @@ function Nullify.blockKill()
 					if not specific and type(rawget(v, "Kick")) == "function" then
 						specific = true
 					end
-					if not specific and info then
-						local oks, src = pcall(info, kill, "s")
+					if not specific and origInfo then
+						local oks, src = pcall(realInfo(), kill, "s")
 						if oks and type(src) == "string" then
 							local s = string.lower(src)
 							specific = string.find(s, "anti", 1, true)
@@ -1008,10 +1031,9 @@ function Nullify.guardNewIndex()
 		if ok2 then wasReadonly = ro end
 	end
 	pcall(setreadonly, mt, false)
-	local w = makeHook(orig, function(t, k, v)
-		local real = REALS.newindex or orig
-		return real(t, k, v)
-	end, "newindex")
+	local w = makeHook(orig, safe(function(t, k, v)
+		return (REALS.newindex or orig)(t, k, v)
+	end, function() return REALS.newindex or orig end), "newindex")
 	if w and wasReadonly ~= nil then pcall(setreadonly, mt, wasReadonly) end
 	return w ~= nil
 end
@@ -1315,7 +1337,7 @@ function Nullify.verify()
 	end
 
 	if CONFIG.cloakConnections and origConns then
-		local okc = pcall(REALS.getconnections or origConns, RunService.Heartbeat)
+		local okc = pcall(realConns(), RunService.Heartbeat)
 		check("connections.hook", okc, "getconnections hook threw")
 	end
 
@@ -1376,6 +1398,7 @@ function Nullify.dump()
 		"identity: " .. tostring(getid and getid() or "?"),
 		"place: " .. tostring(game.PlaceId) .. " job: " .. tostring(game.JobId),
 		"hooks: " .. tostring(count(Nullify.hooks)),
+		"live: " .. liveList(),
 		"detections: " .. tostring(#Nullify.detections),
 		"failures: " .. tostring(#Nullify.failures),
 	}
@@ -1415,12 +1438,12 @@ function Nullify.copy()
 	return ok
 end
 
--- install -------------------------------------------------------
+-- installers ----------------------------------------------------
 local guard = {}
 
-local function install(tbl, field, key, original, spoof)
+local function install(tbl, field, key, original, spoof, getter)
 	if not original or not spoof then return end
-	local w = makeHook(original, spoof, key)
+	local w = makeHook(original, safe(spoof, getter), key)
 	if not w then return end
 	guard[tbl] = guard[tbl] or {}
 	local rec = { hook = w, prev = member(tbl, field), field = false }
@@ -1435,6 +1458,198 @@ local function install(tbl, field, key, original, spoof)
 	end
 end
 
+local INSTALLERS = {}
+local ORDER = { "namecall", "debug", "env", "warn", "print", "require", "http", "conn", "traceback" }
+
+INSTALLERS.warn = function()
+	if not origWarn then return end
+	makeHook(origWarn, safe(function(...)
+		pushCapture("warn", ...)
+		return realWarn()(...)
+	end, realWarn), "warn")
+end
+
+INSTALLERS.print = function()
+	if not origPrint then return end
+	makeHook(origPrint, safe(function(...)
+		pushCapture("print", ...)
+		return realPrint()(...)
+	end, realPrint), "print")
+end
+
+INSTALLERS.namecall = function()
+	if not ncMethod or (not hookmm and not getrawmetatable) then return end
+	local box = {}
+	local body = function(self, ...)
+		local method = ncMethod()
+		if method == "Kick" then
+			local reason = select(1, ...)
+			recordKick(reason)
+			if CONFIG.blockKick then
+				local text = string.lower(tostring(reason))
+				for _, pat in ipairs(CONFIG.blockKickPatterns) do
+					if string.find(text, string.lower(pat), 1, true) then
+						return
+					end
+				end
+			end
+		end
+		if method == "FireServer" or method == "InvokeServer" then
+			if CONFIG.spy then pushSpy(method, self, ...) end
+			if CONFIG.remotes then bumpRemote(self) end
+			if #CONFIG.muteRemotes > 0 then
+				local okn, name = pcall(function() return self.Name end)
+				if okn and name then
+					local lo = string.lower(name)
+					for _, pat in ipairs(CONFIG.muteRemotes) do
+						if string.find(lo, string.lower(pat), 1, true) then
+							Nullify.detect("mute", method .. " " .. name)
+							return
+						end
+					end
+				end
+			end
+		end
+		if CONFIG.trace then pushTrace(method, self) end
+		return (REALS.namecall or box.old)(self, ...)
+	end
+
+	local handler = safe(body, function() return REALS.namecall or box.old end)
+
+	if hookmm then
+		local ok, old = pcall(hookmm, Game, "__namecall", newcc(handler))
+		if ok and type(old) == "function" then
+			box.old = old
+			REALS.namecall = old
+			Nullify.restoreNamecall = function() pcall(hookmm, Game, "__namecall", old) end
+		else
+			fail("namecall", old)
+		end
+	else
+		local ok, mt = pcall(getrawmetatable, Game)
+		if ok and type(mt) == "table" then
+			local orig = rawget(mt, "__namecall")
+			if type(orig) == "function" then
+				box.old = orig
+				makeHook(orig, handler, "namecall")
+			end
+		end
+	end
+end
+
+INSTALLERS.debug = function()
+	install(dbg, "info", "info", origInfo, rawInfo, realInfo)
+	install(dbg, "getinfo", "getinfo", origGetinfo, rawGetinfo, realGetinfo)
+	install(dbg, "getupvalue", "getupvalue", origGetUp, rawGetUp, realGetUp)
+	install(dbg, "setupvalue", "setupvalue", origSetUp, rawSetUp, realSetUp)
+	install(dbg, "getupvalues", "getupvalues", origGetUps, rawGetUps, realGetUps)
+end
+
+INSTALLERS.env = function()
+	install(renv, "getfenv", "getfenv", origGetfenv, rawGetfenv, realGetfenv)
+	install(renv, "setfenv", "setfenv", origSetfenv, rawSetfenv, realSetfenv)
+end
+
+INSTALLERS.traceback = function()
+	if not rawTraceback then return end
+	install(dbg, "traceback", "traceback", origTraceback, rawTraceback,
+		function() return REALS.traceback or origTraceback end)
+end
+
+INSTALLERS.conn = function()
+	if not origConns then return end
+	makeHook(origConns, safe(function(signal)
+		local list = realConns()(signal)
+		if type(list) ~= "table" then return list end
+		local out = {}
+		for i = 1, #list do
+			if not Nullify.connections[list[i]] then out[#out + 1] = list[i] end
+		end
+		return out
+	end, realConns), "getconnections")
+
+	if origGc then
+		makeHook(origGc, safe(function(includeTables)
+			local list = realGc()(includeTables)
+			if type(list) ~= "table" then return list end
+			local out = {}
+			for i = 1, #list do
+				if not Nullify.closures[list[i]] then out[#out + 1] = list[i] end
+			end
+			return out
+		end, realGc), "getgc")
+	end
+end
+
+INSTALLERS.http = function()
+	local seen = {}
+	local function hookHttp(fn)
+		if not fn or seen[fn] then return end
+		seen[fn] = true
+		makeHook(fn, safe(function(url, ...)
+			if blocked(url) then
+				Nullify.detect("block", tostring(url))
+				return CONFIG.blockReturn
+			end
+			local hit = matches(url)
+			if hit then Nullify.detect("http", hit .. " -> " .. tostring(url)) end
+			return fn(url, ...)
+		end, function() return fn end))
+	end
+	hookHttp(member(HttpService, "HttpGet"))
+	hookHttp(member(HttpService, "HttpGetAsync"))
+	hookHttp(member(Game, "HttpGet"))
+end
+
+INSTALLERS.require = function()
+	if not origRequire then return end
+	makeHook(origRequire, safe(function(target)
+		local label
+		if type(target) == "number" then label = "asset:" .. tostring(target)
+		elseif typeof(target) == "Instance" then label = target:GetFullName() end
+		local result = realRequire()(target)
+		if label and type(result) == "table" then
+			local hits = {}
+			for _, k in ipairs({ "Init", "Start", "Run", "AntiCheat", "Detector", "Enable" }) do
+				if result[k] ~= nil then hits[#hits + 1] = k end
+			end
+			if #hits > 0 then
+				Nullify.detect("module", label .. " exposes " .. table.concat(hits, ","))
+			end
+		end
+		return result
+	end, realRequire), "require")
+end
+
+local function runInstaller(key)
+	local fn = INSTALLERS[key]
+	if not fn then return false end
+	local ok, err = pcall(fn)
+	if not ok then
+		fail("installer." .. key, err)
+		return false
+	end
+	Nullify.live[key] = true
+	return true
+end
+
+-- trial ---------------------------------------------------------
+function Nullify.trial(stepDelay)
+	if writefile then pcall(writefile, TRIAL_FILE, "") end
+	note("trial start")
+	task.spawn(function()
+		for _, key in ipairs(ORDER) do
+			if not Nullify.live[key] then
+				local ok = runInstaller(key)
+				note(("%s %s"):format(key, ok and "ok" or "FAIL"))
+				task.wait(stepDelay or 4)
+			end
+		end
+		note("trial complete")
+	end)
+end
+
+-- install -------------------------------------------------------
 local STEPS = {}
 local function step(fn) STEPS[#STEPS + 1] = fn end
 
@@ -1447,169 +1662,20 @@ if CONFIG.cleanGlobals then
 	end)
 end
 
-if CONFIG.capture and origWarn then
-	step(function()
-		makeHook(origWarn, function(...)
-			pushCapture("warn", ...)
-			return (REALS.warn or origWarn)(...)
-		end, "warn")
-	end)
-end
-
-if CONFIG.capture and origPrint then
-	step(function()
-		makeHook(origPrint, function(...)
-			pushCapture("print", ...)
-			return (REALS.print or origPrint)(...)
-		end, "print")
-	end)
-end
-
-if CONFIG.namecall and ncMethod then
-	step(function()
-		local box = {}
-		local handler = newcc(function(self, ...)
-			local method = ncMethod()
-			if method == "Kick" then
-				local reason = select(1, ...)
-				recordKick(reason)
-				if CONFIG.blockKick then
-					local text = string.lower(tostring(reason))
-					for _, pat in ipairs(CONFIG.blockKickPatterns) do
-						if string.find(text, string.lower(pat), 1, true) then
-							return
-						end
-					end
-				end
-			end
-			if method == "FireServer" or method == "InvokeServer" then
-				if CONFIG.spy then pushSpy(method, self, ...) end
-				if CONFIG.remotes then bumpRemote(self) end
-				if #CONFIG.muteRemotes > 0 then
-					local okn, name = pcall(function() return self.Name end)
-					if okn and name then
-						local lo = string.lower(name)
-						for _, pat in ipairs(CONFIG.muteRemotes) do
-							if string.find(lo, string.lower(pat), 1, true) then
-								Nullify.detect("mute", method .. " " .. name)
-								return
-							end
-						end
-					end
-				end
-			end
-			if CONFIG.trace then pushTrace(method, self) end
-			return (REALS.namecall or box.old)(self, ...)
-		end)
-
-		if hookmm then
-			local ok, old = pcall(hookmm, Game, "__namecall", handler)
-			if ok and type(old) == "function" then
-				box.old = old
-				REALS.namecall = old
-				Nullify.restoreNamecall = function() pcall(hookmm, Game, "__namecall", old) end
-				Nullify.namecallHooked = true
-			else
-				fail("namecall", old)
-			end
-		elseif getrawmetatable then
-			local ok, mt = pcall(getrawmetatable, Game)
-			if ok and type(mt) == "table" then
-				local orig = rawget(mt, "__namecall")
-				if type(orig) == "function" then
-					box.old = orig
-					local w = makeHook(orig, handler, "namecall")
-					if w then Nullify.namecallHooked = true end
-				end
-			end
-		end
-	end)
-end
-
-if CONFIG.cloakConnections and origConns then
-	step(function()
-		makeHook(origConns, function(signal)
-			local list = (REALS.getconnections or origConns)(signal)
-			local out = {}
-			if type(list) ~= "table" then return list end
-			for i = 1, #list do
-				if not Nullify.connections[list[i]] then out[#out + 1] = list[i] end
-			end
-			return out
-		end, "getconnections")
-
-		if origGc then
-			makeHook(origGc, function(includeTables)
-				local list = (REALS.getgc or origGc)(includeTables)
-				local out = {}
-				if type(list) ~= "table" then return list end
-				for i = 1, #list do
-					if not Nullify.closures[list[i]] then out[#out + 1] = list[i] end
-				end
-				return out
-			end, "getgc")
-		end
-	end)
-end
-
-if CONFIG.watchHttp then
-	step(function()
-		local seen = {}
-		local function hookHttp(fn)
-			if not fn or seen[fn] then return end
-			seen[fn] = true
-			makeHook(fn, function(url, ...)
-				if blocked(url) then
-					Nullify.detect("block", tostring(url))
-					return CONFIG.blockReturn
-				end
-				local hit = matches(url)
-				if hit then Nullify.detect("http", hit .. " -> " .. tostring(url)) end
-				return fn(url, ...)
-			end)
-		end
-		hookHttp(member(HttpService, "HttpGet"))
-		hookHttp(member(HttpService, "HttpGetAsync"))
-		hookHttp(member(Game, "HttpGet"))
-	end)
-end
-
-if CONFIG.watchRequire and origRequire then
-	step(function()
-		makeHook(origRequire, function(target)
-			local label
-			if type(target) == "number" then label = "asset:" .. tostring(target)
-			elseif typeof(target) == "Instance" then label = target:GetFullName() end
-			local result = (REALS.require or origRequire)(target)
-			if label and type(result) == "table" then
-				local hits = {}
-				for _, k in ipairs({ "Init", "Start", "Run", "AntiCheat", "Detector", "Enable" }) do
-					if result[k] ~= nil then hits[#hits + 1] = k end
-				end
-				if #hits > 0 then
-					Nullify.detect("module", label .. " exposes " .. table.concat(hits, ","))
-				end
-			end
-			return result
-		end, "require")
-	end)
-end
-
-if CONFIG.cloakDebug then
-	step(function() install(dbg, "info", "info", origInfo, spoofInfo) end)
-	step(function() install(dbg, "getinfo", "getinfo", origGetinfo, spoofGetinfo) end)
-	step(function() install(dbg, "getupvalue", "getupvalue", origGetUp, spoofGetUp) end)
-	step(function() install(dbg, "setupvalue", "setupvalue", origSetUp, spoofSetUp) end)
-	step(function() install(dbg, "getupvalues", "getupvalues", origGetUps, spoofGetUps) end)
-end
-
-if CONFIG.cloakEnvironments then
-	step(function() install(renv, "getfenv", "getfenv", origGetfenv, spoofGetfenv) end)
-	step(function() install(renv, "setfenv", "setfenv", origSetfenv, spoofSetfenv) end)
-end
-
-if spoofTraceback then
-	step(function() install(dbg, "traceback", "traceback", origTraceback, spoofTraceback) end)
+for _, key in ipairs(ORDER) do
+	local enabled
+	if key == "debug" then enabled = CONFIG.cloakDebug
+	elseif key == "env" then enabled = CONFIG.cloakEnvironments
+	elseif key == "conn" then enabled = CONFIG.cloakConnections
+	elseif key == "http" then enabled = CONFIG.watchHttp
+	elseif key == "require" then enabled = CONFIG.watchRequire
+	elseif key == "namecall" then enabled = CONFIG.namecall
+	elseif key == "traceback" then enabled = CONFIG.cloakTraceback
+	elseif key == "warn" or key == "print" then enabled = CONFIG.capture
+	end
+	if enabled then
+		step(function() runInstaller(key) end)
+	end
 end
 
 if CONFIG.compat == "strict" then
