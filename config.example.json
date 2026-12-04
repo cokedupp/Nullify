@@ -1,12 +1,16 @@
 {
+  "profile": "standard",
   "identity": 2,
-  "profile": "standard"
-  "killFilter": true,
-  "autoProfile": true, 
-  "namecall": true, 
-  "trace": false, 
-  "remotes": false
-  "deferInstall": true,
+  "autoProfile": true,
+  "capture": true,
+  "captureFile": false,
+  "trace": false,
+  "spy": false,
+  "remotes": false,
+  "muteRemotes": [],
+  "blockKick": false,
+  "blockKickPatterns": ["report it to"],
+  "exempt": [],
   "verbose": true,
   "reportOnDetect": false,
   "metatableGuard": false,
@@ -15,7 +19,5 @@
   "blockReturn": "{}",
   "watchPatterns": ["AntiCheat", "AC_"],
   "lockInterval": 0.25,
-  "locks": [
-    { "path": "Humanoid.WalkSpeed", "value": 16 }
-  ]
+  }
 }
