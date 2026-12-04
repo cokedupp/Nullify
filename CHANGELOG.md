@@ -1,4 +1,24 @@
 # Changelog
+## 1.7
+- `blockKill` now only hooks tables that look like a detector (source contains anti/cheat/detect,
+  or the table carries Kick/Check/Detect/Init). Previously every table with a Kill method was
+  swallowed, including the game's own respawn logic. `killFilter` turns the filter off
+- `guardNewIndex` no longer assigns unguarded, and restores the metatable's previous readonly
+  state instead of forcing it locked
+- Failures are collected in `Nullify.failures` and surfaced in `dump()`. Repeated identical
+  failures log once
+- `compat` value renamed to `strict`; identity stays 2 and is overridable
+- Loader version bumped to 1.7
+
+## 1.6
+- Default identity is now 2, not 8. Adonis' AE treats elevated identity as a tell
+  (`0x16471`); the published universal bypass opens with `setthreadidentity(2)`
+- Added `compat` with an `adonis` preset: blocks `Kill` methods on AE tables and
+  installs a `__newindex` passthrough
+- Added `Nullify.yield(path)` to stop locking a property the server owns
+- `Nullify.hide` elevates to identity 7 only for the reparent, then restores
+- `adonis` added to the census and URL patterns
+
 ## 1.5
 - Fixed: field writes to `debug` / the global env failed on executors that mark library
   tables readonly. Tables are unlocked with `setreadonly` and every write is pcall'd;
