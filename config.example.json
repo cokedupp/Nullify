@@ -2,6 +2,7 @@
   "identity": 2,
   "profile": "standard"
   "killFilter": true,
+  "deferInstall": true,
   "verbose": true,
   "reportOnDetect": false,
   "metatableGuard": false,
