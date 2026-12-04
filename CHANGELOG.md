@@ -1,4 +1,21 @@
 # Changelog
+## 2.1
+- Kick capture. `__namecall` sees `Kick`, records the reason with a timestamp to
+  `nullify_kicks.log` before the process dies, and keeps it in `Nullify.lastKick`. Survives the
+  kick, so the reason can be read on the next join
+- `Nullify.kicks()` / `Nullify.clearKicks()`
+- `Nullify.trace(on)` / `Nullify.traceDump()`: 250-entry ring buffer of namecall methods with
+  class and instance name. `trace = false` by default
+- `Nullify.audit()`: every connection on the hot signals grouped by owning script, suspicious
+  ones first
+- Remote call counting behind `CONFIG.remotes`
+- Cross-session profile ladder. `Nullify.mark()` writes the profile and timestamp to
+  `nullify_state.json`; on the next join on the same place, a run that outlived 90s climbs one
+  rung. `autoProfile = false` disables it
+- `stealth` profile: no hooks, no identity change, no scrub
+- `__namecall` installed via `hookmetamethod`, falling back to the raw metatable
+- `hookmetamethod` and `getnamecallmethod` added to selftest; namecall disables itself if absent
+
 ## 2.0
 - Install is sliced one step per frame; a failing step costs a frame instead of blocking.
   `deferInstall` turns it off
