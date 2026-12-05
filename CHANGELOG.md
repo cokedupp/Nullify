@@ -1,4 +1,17 @@
 # Changelog
+## 2.4
+- `realGetfenv` / `realSetfenv` read `origGetfenv` / `origSetfenv` before those locals existed, so
+  they resolved to globals and returned nil. Every `getfenv()` call handed back nil, game code
+  indexing the result threw, and the detector's pcall caught it — the repeating internal-error
+  kick, and the tamper report. All originals now live in one block above every reader
+- `INSTALLERS.debug` / `env` / `traceback` guard each body for nil before hooking
+- Unified lifecycle: `HOOKS` array, `addHook` / `addMetaHook` to create, `removeHook` to restore,
+  `Nullify.restoreAll()` to tear down. `uninstall` uses it. `blockKill` records each hook
+- Bodies read `REALS.key or origX` inline; the `realX()` form survives only as `safe`'s getter
+- `verify` and `bench` add and remove real records instead of leaking hooks
+- `cloakTraceback` on by default in standard and full
+- `getfenv.zero` verify check added; `getfenv.level` now reports the value it got
+
 ## 2.3
 - `safe()`: every hook body runs under pcall and calls the original on failure, so the game's own
   pcall can never see a Nullify error. This is what the repeating 0x2 was
