@@ -1,4 +1,41 @@
 # Changelog
+## 2.8
+- Loader lost its mirror chain. Seven hosts now race in order, each response is
+  validated for length, doctype and a version marker before being trusted, and
+  the full result table is printed.
+- Payload had been rewritten shorter than 2.6. Every removed feature is back:
+  remote spy, output capture, manifest diff, trial, watchdog re-arm, dump,
+  steps listing.
+- `manifestDepth` was fixed at 3 and now reads from boot.
+- `spy` step: wraps client remote callbacks in both directions with a ring
+  buffer, `spyPrint()`.
+- `capture` step: records `print` and `warn` with recursion guard,
+  `capturedPrint()`.
+- `manifest` / `manifestDiff()`: depth-limited tree snapshot and set diff.
+- `trial(ms)`: install, observe, uninstall, report lag and kick count.
+- Watchdog: re-arms a hook that something removed, logs only on change.
+- `stepsPrint()`, `dump()`, `costClear()`, `lagReset()`.
+- Loader records the winning host in `getgenv().NULLIFY_MIRROR`.
+- `standard` now includes spy, capture and gui; `full` adds manifest.
+
+## 2.7
+- Loader returned nil. Hash is now computed locally from the payload source
+  instead of a fetched hash file, and `return hash` is the last top-level
+  statement, so the return value is structural rather than conditional.
+- Freeze after arming. Every scan loop now runs through a cooperative slicer
+  with a millisecond budget and yields inside the step body, not only between
+  steps.
+- `full` was reached by auto-escalation from an empty boot table. Default is
+  `standard`; escalation is now opt-in.
+- `slicer` with per-slice `budget`.
+- Kick capture by wrapping client remote callbacks, with remote name, message
+  and offset recorded. Suppression returns before the handler runs.
+- `tamperTest()` stepwise installer that prints the active step first.
+- Per-step `on` / `off` live toggles and `isolate(name)`.
+- `safeMode()` and `panic()`.
+- `verify()` expectation map, so a step that is off is no longer reported broken.
+- Loader emits the hash on five paths and returns it.
+
 ## 2.6
 - **`freeze()` / `reapply()` / `rollback()`** — pull every hook at once and put them back, or undo
   the most recent single hook. `freeze` is the panic button when a game starts fighting
