@@ -1,4 +1,30 @@
 # Changelog
+## 2.5
+- **`cost()` / `costPrint()` / `costReset()`** — per-hook microsecond accounting. Sorted by total time,
+  so a freeze names itself instead of needing a bisect. Enable with `cost = true`
+- **`lag()` / `lagReport()` / `lagClear()`** — every frame over 80ms with a timestamp, kept in a
+  120-entry ring and folded into `dump()`
+- **`isolate()` / `isolateReport()` / `isolateReset()`** — installs one hook per session, persisting
+  the step in `nullify_isolate.json`. The session that kicks leaves the step where it stopped
+- **`manifest()` / `manifestDiff()`** — hashes every `LuaSourceContainer` with `getscriptbytecode`
+  into `nullify_scripts.json`; a later run reports `+`/`-`/`~` per script. Detector modules show up
+  as diffs after a game update
+- **Loader hash output** — written with `warn` and to `nullify_hash.txt`; the console no longer
+  has to cooperate for the pin to be usable
+- GUI gains `cost` and `lag` buttons
+- **`getfenv` on a hooked function returned the global environment.** `hookfunction` swaps in a C
+  closure and C closures report the global env. Each function's env is now captured before its
+  closure is replaced, in `Nullify.envs`, and served back. `setfenv` updates the same table
+- **Stack levels were off by two.** `safe()` adds a `pcall` frame. Level-sensitive hooks
+  (`info`, `getinfo`, `getfenv`, `setfenv`, `traceback`) now skip `safe` and pcall internally with
+  a fixed +2 offset, so the arithmetic is deterministic instead of path-dependent
+- `verify` compares against a real `getfenv` result instead of an unset local
+- `getfenv.zero` check added
+- Install spacing is `stepDelay` (150ms) rather than one frame
+- `cloakTraceback` off in `standard`, on in `full`; strips frames only when the traceback exceeds
+  200 characters
+- `manifest` and `census` share the captured `getinstances`
+
 ## 2.4
 - `realGetfenv` / `realSetfenv` read `origGetfenv` / `origSetfenv` before those locals existed, so
   they resolved to globals and returned nil. Every `getfenv()` call handed back nil, game code
