@@ -1,6 +1,6 @@
 --!nocheck
 --[[================================================================
-    Nullify  ·  v2.5
+    Nullify  ·  v2.6
 
     Rules:
       1. Every `orig*` local is declared before any reader.
@@ -11,14 +11,18 @@
          restoreAll.
 
     Diagnostics
-      cost()      µs per hook, sorted. Names a freeze.
-      lag()       frame stalls over 80ms with timestamps.
-      isolate()   adds one hook per session, persists the step.
-      manifest()  hashes every script; manifestDiff() shows changes.
-      kicks()     reasons and tracebacks.
+      cost()      µs per hook AND ms per installer, sorted.
+      lag()       frame stalls over 80ms.
+      timeline()  detections, kicks, stalls and installs in order.
+      isolate()   one hook per session, persisted.
+      manifest()  script hashes; manifestDiff() shows changes.
+
+    Control
+      freeze() / reapply() / rollback()
+      export() / import() / preset()
 ================================================================]]
 
-local NUL_VERSION = "2.5"
+local NUL_VERSION = "2.6"
 
 local function pick(...)
 	for i = 1, select("#", ...) do
@@ -102,6 +106,7 @@ local CONFIG = {
 	capture           = true,
 	captureFile       = false,
 	cost              = false,
+	isolate           = false,
 	trace             = false,
 	spy               = false,
 	remotes           = false,
@@ -178,9 +183,12 @@ Nullify.killed      = {}
 Nullify.live        = {}
 Nullify.cost        = {}
 Nullify.calls       = {}
+Nullify.installCost = {}
 Nullify.lag         = {}
+Nullify.timeline    = {}
 Nullify.installed   = false
 Nullify.ready       = false
+Nullify.frozen      = false
 Nullify.lastKick    = nil
 
 local REALS = {}
@@ -192,10 +200,19 @@ local function count(t)
 	return n
 end
 
+local TL_MAX = 200
+local function tl(kind, text)
+	Nullify.timeline[#Nullify.timeline + 1] = {
+		t = os.clock(), k = kind, m = tostring(text),
+	}
+	if #Nullify.timeline > TL_MAX then table.remove(Nullify.timeline, 1) end
+end
+
 local SEEN_FAIL = {}
 local function fail(where, err)
 	local key = tostring(where)
 	Nullify.failures[#Nullify.failures + 1] = key .. ": " .. tostring(err)
+	tl("fail", key .. ": " .. tostring(err))
 	if not SEEN_FAIL[key] then
 		SEEN_FAIL[key] = true
 		log("fail %s: %s", key, tostring(err))
@@ -253,6 +270,7 @@ end
 local function record(rec)
 	HOOKS[#HOOKS + 1] = rec
 	Nullify.live[rec.key] = true
+	tl("hook", rec.key)
 	return rec
 end
 
@@ -264,7 +282,6 @@ local function addHook(original, key, body, getter, tbl, field, noSafe)
 	if CONFIG.cost then inner = costWrap(key, inner) end
 	rec.wrapped = newcc(inner)
 
-	-- environment must be read before the closure is replaced
 	if origGetfenv then
 		local oke, env = pcall(origGetfenv, original)
 		if oke and env ~= nil then Nullify.envs[original] = env end
@@ -325,6 +342,7 @@ local function removeHook(rec)
 	end
 	Nullify.live[rec.key] = nil
 	Nullify.hooks[rec.wrapped] = nil
+	tl("unhook", rec.key)
 end
 
 function Nullify.restoreAll()
@@ -335,6 +353,29 @@ function Nullify.restoreAll()
 	Nullify.calls = {}
 end
 
+function Nullify.rollback()
+	local rec = HOOKS[#HOOKS]
+	if not rec then return false end
+	removeHook(rec)
+	HOOKS[#HOOKS] = nil
+	return true
+end
+
+function Nullify.freeze()
+	Nullify.frozen = true
+	Nullify.restoreAll()
+	tl("freeze", "all hooks removed")
+	return true
+end
+
+function Nullify.reapply()
+	Nullify.frozen = false
+	for _, key in ipairs(ORDER) do
+		if Nullify.enabled(key) and not Nullify.live[key] then runInstaller(key) end
+	end
+	return true
+end
+
 -- profile -------------------------------------------------------
 CONFIG.autoProfile = BOOT.autoProfile ~= false
 
@@ -343,7 +384,7 @@ local TRIAL_FILE   = "nullify_trial.log"
 local ISO_FILE     = "nullify_isolate.json"
 local SCRIPT_FILE  = "nullify_scripts.json"
 local LADDER = { clean = "standard", standard = "full" }
-local ORDER = { "namecall", "debug", "env", "warn", "print", "require", "http", "conn", "traceback" }
+local ORDER = { "debug", "env", "warn", "print", "require", "http", "conn", "traceback", "namecall" }
 
 local function readJson(path)
 	if not (isfile and readfile and isfile(path)) then return nil end
@@ -355,8 +396,13 @@ local function readJson(path)
 end
 
 local function writeJson(path, tbl)
-	if not writefile then return end
-	pcall(writefile, path, HttpService:JSONEncode(tbl))
+	if not writefile then return false end
+	local ok = pcall(writefile, path, HttpService:JSONEncode(tbl))
+	if not ok and makefolder then
+		pcall(makefolder, "Nullify")
+		ok = pcall(writefile, "Nullify/" .. path, HttpService:JSONEncode(tbl))
+	end
+	return ok
 end
 
 function Nullify.mark()
@@ -438,6 +484,33 @@ if BOOT.configUrl and BOOT.configUrl ~= "" then
 		local ok, decoded = pcall(HttpService.JSONDecode, HttpService, body)
 		if ok then merge(decoded) end
 	end)
+end
+
+-- config export -------------------------------------------------
+function Nullify.export()
+	local out = {}
+	for k, v in pairs(CONFIG) do
+		local tv = type(v)
+		if tv == "boolean" or tv == "number" or tv == "string" then out[k] = v end
+	end
+	return HttpService:JSONEncode(out)
+end
+
+function Nullify.import(json)
+	local ok, decoded = pcall(HttpService.JSONDecode, HttpService, json)
+	if not ok or type(decoded) ~= "table" then return false end
+	merge(decoded)
+	return true
+end
+
+function Nullify.preset(name, save)
+	if type(name) ~= "string" then return false end
+	local path = "nullify_preset_" .. name .. ".json"
+	if save then return writeJson(path, HttpService:JSONDecode(Nullify.export())) end
+	local saved = readJson(path)
+	if not saved then return false end
+	merge(saved)
+	return true
 end
 
 -- isolate -------------------------------------------------------
@@ -569,20 +642,21 @@ function Nullify.costReport()
 	for key, total in pairs(Nullify.cost) do
 		local calls = Nullify.calls[key] or 0
 		rows[#rows + 1] = {
-			key = key,
-			totalMs = total * 1000,
-			calls = calls,
+			key = key, totalMs = total * 1000, calls = calls,
 			avgUs = calls > 0 and (total * 1e6 / calls) or 0,
 		}
+	end
+	for key, ms in pairs(Nullify.installCost) do
+		rows[#rows + 1] = { key = "install:" .. key, totalMs = ms, calls = 1, avgUs = ms * 1000 }
 	end
 	table.sort(rows, function(a, b) return a.totalMs > b.totalMs end)
 	return rows
 end
 
 function Nullify.costPrint()
-	local out = { "hook                 total ms    calls   avg us" }
+	local out = { "hook                     total ms    calls   avg us" }
 	for _, r in ipairs(Nullify.costReport()) do
-		out[#out + 1] = ("%-20s %9.2f %8d %8.2f"):format(r.key, r.totalMs, r.calls, r.avgUs)
+		out[#out + 1] = ("%-22s %9.2f %8d %8.2f"):format(r.key, r.totalMs, r.calls, r.avgUs)
 	end
 	return table.concat(out, "\n")
 end
@@ -590,6 +664,7 @@ end
 function Nullify.costReset()
 	Nullify.cost = {}
 	Nullify.calls = {}
+	Nullify.installCost = {}
 end
 
 -- lag -----------------------------------------------------------
@@ -607,6 +682,21 @@ end
 
 function Nullify.lagClear()
 	Nullify.lag = {}
+end
+
+-- timeline ------------------------------------------------------
+function Nullify.timelineDump()
+	local out = {}
+	for i = 1, #Nullify.timeline do
+		local e = Nullify.timeline[i]
+		out[#out + 1] = string.format("%7.3f  %-6s %s", e.t, e.k, e.m)
+	end
+	if #out == 0 then return "empty" end
+	return table.concat(out, "\n")
+end
+
+function Nullify.timelineClear()
+	Nullify.timeline = {}
 end
 
 -- trace ring ----------------------------------------------------
@@ -726,6 +816,7 @@ function Nullify.detect(kind, detail)
 	Nullify.detections[#Nullify.detections + 1] = {
 		t = os.clock(), kind = tostring(kind), detail = tostring(detail),
 	}
+	tl("detect", kind .. " " .. tostring(detail))
 	log("detect [%s] %s", kind, detail)
 	if CONFIG.reportOnDetect then task.spawn(Nullify.report) end
 end
@@ -749,6 +840,7 @@ function Nullify.manifest()
 		end
 	end
 	writeJson(SCRIPT_FILE, list)
+	tl("manifest", tostring(#list) .. " scripts")
 	return #list
 end
 
@@ -908,7 +1000,6 @@ local rawInfo, rawGetinfo, rawGetUp, rawSetUp, rawGetUps, rawTraceback
 local rawGetfenv, rawSetfenv
 
 if CONFIG.cloakDebug and origInfo then
-	-- +2 accounts for the internal pcall frame and this body
 	rawInfo = function(a, b, c)
 		local real = REALS.info or origInfo
 		if not real then return "[C]" end
@@ -1299,6 +1390,40 @@ function Nullify.strict()
 	Nullify.blockKill()
 end
 
+-- protect -------------------------------------------------------
+function Nullify.protect()
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not hum then return false end
+	Nullify.lockInstance(hum, { WalkSpeed = hum.WalkSpeed, JumpPower = hum.JumpPower })
+	tl("protect", "humanoid " .. tostring(hum.WalkSpeed) .. "/" .. tostring(hum.JumpPower))
+	return true
+end
+
+function Nullify.characterSnapshot()
+	local char = LocalPlayer.Character
+	if not char then return false end
+	local names = {}
+	for _, part in ipairs(char:GetChildren()) do names[#names + 1] = part.Name end
+	Nullify.charParts = names
+	return true
+end
+
+function Nullify.characterDiff()
+	local char = LocalPlayer.Character
+	if not char or not Nullify.charParts then return "no snapshot" end
+	local before = {}
+	for _, n in ipairs(Nullify.charParts) do before[n] = true end
+	local out = {}
+	for _, part in ipairs(char:GetChildren()) do
+		if not before[part.Name] then out[#out + 1] = "+ " .. part.Name end
+		before[part.Name] = nil
+	end
+	for name in pairs(before) do out[#out + 1] = "- " .. name end
+	if #out == 0 then return "no changes" end
+	return table.concat(out, "\n")
+end
+
 -- gui -----------------------------------------------------------
 function Nullify.gui()
 	if Nullify.frame and Nullify.frame.Parent then
@@ -1314,7 +1439,7 @@ function Nullify.gui()
 	sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 
 	local frame = Instance.new("Frame")
-	frame.Size = UDim2.fromOffset(320, 288)
+	frame.Size = UDim2.fromOffset(320, 300)
 	frame.Position = UDim2.new(0, 20, 0, 90)
 	frame.BackgroundColor3 = Color3.fromRGB(16, 16, 18)
 	frame.BorderSizePixel = 0
@@ -1350,7 +1475,7 @@ function Nullify.gui()
 	status.Parent = frame
 
 	local output = Instance.new("TextLabel")
-	output.Size = UDim2.new(1, -20, 0, 150)
+	output.Size = UDim2.new(1, -20, 0, 160)
 	output.Position = UDim2.fromOffset(10, 58)
 	output.BackgroundColor3 = Color3.fromRGB(24, 24, 28)
 	output.BorderSizePixel = 0
@@ -1365,7 +1490,7 @@ function Nullify.gui()
 
 	local row = Instance.new("Frame")
 	row.Size = UDim2.new(1, -20, 0, 24)
-	row.Position = UDim2.fromOffset(10, 216)
+	row.Position = UDim2.fromOffset(10, 226)
 	row.BackgroundTransparency = 1
 	row.Parent = frame
 
@@ -1376,7 +1501,7 @@ function Nullify.gui()
 
 	local function button(text, fn, width)
 		local b = Instance.new("TextButton")
-		b.Size = UDim2.new(0, width or 48, 1, 0)
+		b.Size = UDim2.new(0, width or 47, 1, 0)
 		b.BackgroundColor3 = Color3.fromRGB(32, 32, 38)
 		b.BorderSizePixel = 0
 		b.Text = text
@@ -1393,6 +1518,7 @@ function Nullify.gui()
 	button("verify", function() output.Text = (Nullify.status()) end)
 	button("cost", function() output.Text = Nullify.costPrint() end)
 	button("lag", function() output.Text = Nullify.lagReport() end)
+	button("time", function() output.Text = Nullify.timelineDump() end)
 	button("audit", function()
 		local lines = {}
 		for i, r in ipairs(Nullify.audit()) do
@@ -1405,26 +1531,38 @@ function Nullify.gui()
 		local t = Nullify.lastKick
 		output.Text = t and (t.reason .. "\n" .. t.trace) or "no kick recorded"
 	end)
-	button("copy", function()
-		output.Text = Nullify.copy() and "copied" or "no clipboard"
-	end)
 
-	local bottom = Instance.new("TextLabel")
-	bottom.Size = UDim2.new(1, -20, 0, 40)
-	bottom.Position = UDim2.fromOffset(10, 244)
+	local bottom = Instance.new("Frame")
+	bottom.Size = UDim2.new(1, -20, 0, 34)
+	bottom.Position = UDim2.fromOffset(10, 256)
 	bottom.BackgroundTransparency = 1
-	bottom.Text = "uninstall"
-	bottom.TextColor3 = Color3.fromRGB(200, 130, 130)
-	bottom.Font = Enum.Font.GothamMedium
-	bottom.TextSize = 11
-	bottom.TextXAlignment = Enum.TextXAlignment.Left
 	bottom.Parent = frame
-	bottom.InputBegan:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 then
-			Nullify.uninstall()
-			sg.Enabled = false
-		end
-	end)
+
+	local bl = Instance.new("UIListLayout")
+	bl.FillDirection = Enum.FillDirection.Horizontal
+	bl.Padding = UDim.new(0, 3)
+	bl.Parent = bottom
+
+	local function mini(text, fn)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.new(0, 62, 1, 0)
+		b.BackgroundColor3 = Color3.fromRGB(28, 28, 34)
+		b.BorderSizePixel = 0
+		b.Text = text
+		b.TextColor3 = Color3.fromRGB(200, 200, 210)
+		b.Font = Enum.Font.GothamMedium
+		b.TextSize = 10
+		b.Parent = bottom
+		b.MouseButton1Click:Connect(function()
+			local ok, res = pcall(fn)
+			if not ok then output.Text = tostring(res) end
+		end)
+	end
+
+	mini("copy", function() output.Text = Nullify.copy() and "copied" or "no clipboard" end)
+	mini("freeze", function() Nullify.freeze(); output.Text = "frozen" end)
+	mini("reapply", function() Nullify.reapply(); output.Text = "reapplied" end)
+	mini("uninstall", function() Nullify.uninstall(); sg.Enabled = false end)
 
 	local dragging, dragStart, startPos
 	title.InputBegan:Connect(function(input)
@@ -1570,9 +1708,7 @@ function Nullify.verify()
 				"debug.info reports " .. tostring(src))
 			if CONFIG.cloakEnvironments then
 				local okg, env = pcall(getfenv, rec.wrapped)
-				local expect = pcall(getfenv, dummy)
-				check("debug.env", okg and expect and env == getfenv(dummy),
-					"got " .. tostring(env))
+				check("debug.env", okg and env == getfenv(dummy), "got " .. tostring(env))
 			end
 			removeHook(rec)
 		else
@@ -1583,11 +1719,9 @@ function Nullify.verify()
 	if CONFIG.cloakEnvironments then
 		local function probe() return getfenv(1) end
 		local okp, env = pcall(probe)
-		check("getfenv.level", okp and type(env) == "table",
-			"getfenv(1) returned " .. tostring(env))
+		check("getfenv.level", okp and type(env) == "table", "returned " .. tostring(env))
 		local okz, zero = pcall(getfenv)
-		check("getfenv.zero", okz and type(zero) == "table",
-			"getfenv() returned " .. tostring(zero))
+		check("getfenv.zero", okz and type(zero) == "table", "returned " .. tostring(zero))
 	end
 
 	if CONFIG.capture then
@@ -1678,14 +1812,17 @@ function Nullify.dump()
 		for line in captured:gmatch("[^\n]+") do table.insert(out, "  " .. line) end
 	end
 	local cost = Nullify.costPrint()
-	if #Nullify.cost > 0 then
-		table.insert(out, "cost:")
-		for line in cost:gmatch("[^\n]+") do table.insert(out, "  " .. line) end
-	end
+	table.insert(out, "cost:")
+	for line in cost:gmatch("[^\n]+") do table.insert(out, "  " .. line) end
 	local lag = Nullify.lagReport()
 	if lag ~= "no stalls over 80ms" then
 		table.insert(out, "lag:")
 		for line in lag:gmatch("[^\n]+") do table.insert(out, "  " .. line) end
+	end
+	local tlDump = Nullify.timelineDump()
+	if tlDump ~= "empty" then
+		table.insert(out, "timeline:")
+		for line in tlDump:gmatch("[^\n]+") do table.insert(out, "  " .. line) end
 	end
 	local census = Nullify.census(true)
 	table.insert(out, "suspect scripts: " .. tostring(#census))
@@ -1852,14 +1989,29 @@ INSTALLERS.require = function()
 	end, realRequire)
 end
 
+function Nullify.enabled(key)
+	if key == "debug" then return CONFIG.cloakDebug end
+	if key == "env" then return CONFIG.cloakEnvironments end
+	if key == "conn" then return CONFIG.cloakConnections end
+	if key == "http" then return CONFIG.watchHttp end
+	if key == "require" then return CONFIG.watchRequire end
+	if key == "namecall" then return CONFIG.namecall end
+	if key == "traceback" then return CONFIG.cloakTraceback end
+	return CONFIG.capture
+end
+
 local function runInstaller(key)
 	local fn = INSTALLERS[key]
 	if not fn then return false end
+	local t0 = os.clock()
 	local ok, err = pcall(fn)
+	local ms = (os.clock() - t0) * 1000
+	Nullify.installCost[key] = (Nullify.installCost[key] or 0) + ms
 	if not ok then
 		fail("installer." .. key, err)
 		return false
 	end
+	if ms > 120 then tl("slow", ("install %s %.0fms"):format(key, ms)) end
 	return true
 end
 
@@ -1893,17 +2045,7 @@ end
 local limit = CONFIG.isolate and math.min(Nullify.isolateStep, #ORDER) or #ORDER
 for i = 1, limit do
 	local key = ORDER[i]
-	local enabled
-	if key == "debug" then enabled = CONFIG.cloakDebug
-	elseif key == "env" then enabled = CONFIG.cloakEnvironments
-	elseif key == "conn" then enabled = CONFIG.cloakConnections
-	elseif key == "http" then enabled = CONFIG.watchHttp
-	elseif key == "require" then enabled = CONFIG.watchRequire
-	elseif key == "namecall" then enabled = CONFIG.namecall
-	elseif key == "traceback" then enabled = CONFIG.cloakTraceback
-	else enabled = CONFIG.capture
-	end
-	if enabled then step(function() runInstaller(key) end) end
+	if Nullify.enabled(key) then step(function() runInstaller(key) end) end
 end
 
 if CONFIG.compat == "strict" then
@@ -1931,6 +2073,7 @@ track(RunService.Heartbeat:Connect(function()
 	prevBeat = now
 	if delta > 0.08 then
 		Nullify.lag[#Nullify.lag + 1] = { t = now, ms = delta * 1000 }
+		tl("stall", ("%.0fms"):format(delta * 1000))
 		if #Nullify.lag > LAG_MAX then table.remove(Nullify.lag, 1) end
 	end
 
