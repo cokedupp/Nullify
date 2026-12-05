@@ -106,7 +106,9 @@ local Nullify = {
   version = VERSION,
   profile = type(BOOT.profile) == "string" and BOOT.profile or "standard",
   armed = false,
+  armedAt = nil,
   config = {},
+  steps = {},
   hooks = {},
   envs = {},
   cost = {},
@@ -119,6 +121,7 @@ local Nullify = {
   manifestAt = nil,
   gui = nil,
   identity = nil,
+  executor = nil,
   mirror = getgenv().NULLIFY_MIRROR,
   hash = getgenv().NULLIFY_HASH,
   watchdog = nil,
@@ -673,14 +676,14 @@ end
 
 step("capture", 2, false, function()
   if type(_G.print) == "function" then
-    local h = makeCapture("print", ORIG.print or _G.print)
     ORIG.print = ORIG.print or _G.print
+    local h = makeCapture("print", ORIG.print)
     makeHook("capture.print", _G.print, h)
     pcall(function() _G.print = HOOKED["capture.print"] end)
   end
   if type(_G.warn) == "function" then
-    local h = makeCapture("warn", ORIG.warn or _G.warn)
     ORIG.warn = ORIG.warn or _G.warn
+    local h = makeCapture("warn", ORIG.warn)
     makeHook("capture.warn", _G.warn, h)
     pcall(function() _G.warn = HOOKED["capture.warn"] end)
   end
@@ -810,6 +813,11 @@ end)
 --===============================================================
 -- 12. watchdog
 --===============================================================
+local WATCH_KEYS = {
+  env = "getfenv", info = "debug.info", conn = "getconnections",
+  gc = "getgc", namecall = "__namecall", newindex = "__newindex",
+}
+
 local function watchdogStart()
   if Nullify.watchdog then return end
   local last = nil
@@ -817,10 +825,7 @@ local function watchdogStart()
     while Nullify.armed do
       task.wait(2)
       local missing = {}
-      for name, key in next, {
-        env = "getfenv", info = "debug.info", conn = "getconnections",
-        gc = "getgc", namecall = "__namecall", newindex = "__newindex",
-      } do
+      for name, key in next, WATCH_KEYS do
         if enabled(name) and not HOOKED[key] then missing[#missing + 1] = key end
       end
       local sig = table.concat(missing, ",")
@@ -829,7 +834,7 @@ local function watchdogStart()
         Nullify.rearmed = Nullify.rearmed + 1
         event("rearm", sig)
         log("watchdog re-arming: " .. sig)
-        for name in next, { env = 1, info = 1, conn = 1, gc = 1, namecall = 1, newindex = 1 } do
+        for name in next, WATCH_KEYS do
           if enabled(name) then pcall(STEPS[name].run) end
         end
       elseif sig == "" then
