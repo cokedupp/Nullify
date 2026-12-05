@@ -1,24 +1,24 @@
 --!nocheck
 --[[================================================================
-    Nullify  ·  v2.4
+    Nullify  ·  v2.5
 
     Rules:
-      1. Every `orig*` local is declared before any function that
-         reads it. Locals declared later resolve to globals and blow
-         up silently — that is what broke getfenv in 2.3.
-      2. A hook never propagates an error: safe() pcalls the body and
-         calls the original on failure.
-      3. One lifecycle: HOOKS array, addHook/addMetaHook to create,
-         removeHook to restore, restoreAll to tear down.
+      1. Every `orig*` local is declared before any reader.
+      2. Hooks never propagate errors; level-sensitive hooks pcall
+         internally with a fixed +2 offset instead of using safe().
+      3. A hooked function's environment is captured BEFORE hooking.
+      4. One lifecycle: HOOKS, addHook/addMetaHook, removeHook,
+         restoreAll.
 
-    Profiles
-      stealth   nothing
-      clean     globals + identity + locks
-      standard  + debug/env/connection cloaks, module watch, capture, traceback
-      full      + Kill blocker + newindex guard
+    Diagnostics
+      cost()      µs per hook, sorted. Names a freeze.
+      lag()       frame stalls over 80ms with timestamps.
+      isolate()   adds one hook per session, persists the step.
+      manifest()  hashes every script; manifestDiff() shows changes.
+      kicks()     reasons and tracebacks.
 ================================================================]]
 
-local NUL_VERSION = "2.4"
+local NUL_VERSION = "2.5"
 
 local function pick(...)
 	for i = 1, select("#", ...) do
@@ -53,7 +53,12 @@ local function trim(s, n)
 	return s
 end
 
--- body under pcall, original on failure, nil only if both fail
+local function djb2(s)
+	local h = 5381
+	for i = 1, #s do h = (h * 33 + string.byte(s, i)) % 4294967296 end
+	return string.format("%08x", h)
+end
+
 local function safe(body, getOriginal)
 	return function(...)
 		local ok, res = pcall(body, ...)
@@ -71,6 +76,7 @@ local hookfn   = pick(hookfunction, replaceclosure, hookfunc, detour_function)
 local hookmm   = pick(hookmetamethod)
 local newcc    = pick(newcclosure) or function(f) return f end
 local ncMethod = pick(getnamecallmethod)
+local bcGet    = pick(getscriptbytecode)
 local genv     = pick(getgenv) and getgenv() or _G
 local renv     = pick(getrenv) and getrenv() or getfenv(0)
 local setid    = pick(setthreadidentity, set_thread_identity)
@@ -89,12 +95,13 @@ local CONFIG = {
 	cloakDebug        = true,
 	cloakEnvironments = true,
 	cloakConnections  = true,
-	cloakTraceback    = true,
+	cloakTraceback    = false,
 	watchHttp         = true,
 	watchRequire      = true,
 	namecall          = true,
 	capture           = true,
 	captureFile       = false,
+	cost              = false,
 	trace             = false,
 	spy               = false,
 	remotes           = false,
@@ -110,6 +117,7 @@ local CONFIG = {
 	compat            = "",
 	autoProfile       = true,
 	deferInstall      = true,
+	stepDelay         = 0.15,
 	rescanDelay       = 5,
 	lockInterval      = 0.25,
 	verbose           = true,
@@ -133,7 +141,7 @@ local PROFILES = {
 	standard = {
 		cleanGlobals = true, cloakDebug = true, cloakEnvironments = true,
 		cloakConnections = true, watchHttp = true, watchRequire = true, namecall = true,
-		capture = true, cloakTraceback = true, compat = "",
+		capture = true, cloakTraceback = false, compat = "",
 		newindexGuard = false, metatableGuard = false,
 	},
 	full = {
@@ -160,6 +168,7 @@ local Nullify = {}
 genv.Nullify = Nullify
 Nullify.version     = NUL_VERSION
 Nullify.hooks       = {}
+Nullify.envs        = {}
 Nullify.closures    = {}
 Nullify.connections = {}
 Nullify.locks       = {}
@@ -167,6 +176,9 @@ Nullify.detections  = {}
 Nullify.failures    = {}
 Nullify.killed      = {}
 Nullify.live        = {}
+Nullify.cost        = {}
+Nullify.calls       = {}
+Nullify.lag         = {}
 Nullify.installed   = false
 Nullify.ready       = false
 Nullify.lastKick    = nil
@@ -202,6 +214,7 @@ local origPrint      = renv.print
 local origRequire    = renv.require
 local origConns      = pick(getconnections)
 local origGc         = pick(getgc)
+local origInstances  = pick(getinstances)
 local origInfo       = dbg and dbg.info
 local origGetinfo    = dbg and dbg.getinfo
 local origGetUp      = dbg and dbg.getupvalue
@@ -211,7 +224,6 @@ local origTraceback  = dbg and dbg.traceback
 local origGetfenv    = renv.getfenv
 local origSetfenv    = renv.setfenv
 
--- getters: what safe() calls when a body throws ----------------
 local function realInfo() return REALS.info or origInfo end
 local function realGetinfo() return REALS.getinfo or origGetinfo end
 local function realGetUp() return REALS.getupvalue or origGetUp end
@@ -228,16 +240,36 @@ local function realGc() return REALS.getgc or origGc end
 local function realNamecall() return REALS.namecall end
 
 -- lifecycle -----------------------------------------------------
+local function costWrap(key, fn)
+	return function(...)
+		local t0 = os.clock()
+		local res = fn(...)
+		Nullify.cost[key] = (Nullify.cost[key] or 0) + (os.clock() - t0)
+		Nullify.calls[key] = (Nullify.calls[key] or 0) + 1
+		return res
+	end
+end
+
 local function record(rec)
 	HOOKS[#HOOKS + 1] = rec
 	Nullify.live[rec.key] = true
 	return rec
 end
 
-local function addHook(original, key, body, getter, tbl, field)
+local function addHook(original, key, body, getter, tbl, field, noSafe)
 	if not original or not body or not hookfn then return nil end
 	local rec = { key = key, tbl = tbl, field = field }
-	rec.wrapped = newcc(safe(body, getter))
+
+	local inner = noSafe and body or safe(body, getter)
+	if CONFIG.cost then inner = costWrap(key, inner) end
+	rec.wrapped = newcc(inner)
+
+	-- environment must be read before the closure is replaced
+	if origGetfenv then
+		local oke, env = pcall(origGetfenv, original)
+		if oke and env ~= nil then Nullify.envs[original] = env end
+	end
+
 	local ok, ret = pcall(hookfn, original, rec.wrapped)
 	if not ok then
 		fail("hook." .. tostring(key), ret)
@@ -262,7 +294,10 @@ end
 local function addMetaHook(instance, name, key, body, getter)
 	if not hookmm or not body then return nil end
 	local rec = { key = key, meta = true }
-	rec.wrapped = newcc(safe(body, getter))
+	local inner = safe(body, getter)
+	if CONFIG.cost then inner = costWrap(key, inner) end
+	rec.wrapped = newcc(inner)
+
 	local ok, old = pcall(hookmm, instance, name, rec.wrapped)
 	if not ok or type(old) ~= "function" then
 		fail("meta." .. tostring(key), old)
@@ -296,37 +331,41 @@ function Nullify.restoreAll()
 	for i = #HOOKS, 1, -1 do removeHook(HOOKS[i]) end
 	HOOKS = {}
 	for k in pairs(REALS) do REALS[k] = nil end
+	Nullify.cost = {}
+	Nullify.calls = {}
 end
 
 -- profile -------------------------------------------------------
 CONFIG.autoProfile = BOOT.autoProfile ~= false
 
-local STATE_FILE = "nullify_state.json"
-local TRIAL_FILE = "nullify_trial.log"
+local STATE_FILE   = "nullify_state.json"
+local TRIAL_FILE   = "nullify_trial.log"
+local ISO_FILE     = "nullify_isolate.json"
+local SCRIPT_FILE  = "nullify_scripts.json"
 local LADDER = { clean = "standard", standard = "full" }
+local ORDER = { "namecall", "debug", "env", "warn", "print", "require", "http", "conn", "traceback" }
 
-local function loadState()
-	if not (isfile and readfile and isfile(STATE_FILE)) then return nil end
-	local ok, body = pcall(readfile, STATE_FILE)
+local function readJson(path)
+	if not (isfile and readfile and isfile(path)) then return nil end
+	local ok, body = pcall(readfile, path)
 	if not ok or not body then return nil end
 	local ok2, decoded = pcall(HttpService.JSONDecode, HttpService, body)
-	if not ok2 or type(decoded) ~= "table" then return nil end
+	if not ok2 then return nil end
 	return decoded
 end
 
-function Nullify.mark()
+local function writeJson(path, tbl)
 	if not writefile then return end
-	pcall(writefile, STATE_FILE, HttpService:JSONEncode({
-		profile = CONFIG.profile,
-		at = os.time(),
-		place = tostring(game.PlaceId),
-	}))
+	pcall(writefile, path, HttpService:JSONEncode(tbl))
+end
+
+function Nullify.mark()
+	writeJson(STATE_FILE, { profile = CONFIG.profile, at = os.time(), place = tostring(game.PlaceId) })
 end
 
 function Nullify.adapt()
-	local state = loadState()
-	if not state then return CONFIG.profile, "no state" end
-	if tostring(state.place) ~= tostring(game.PlaceId) then return CONFIG.profile, "other place" end
+	local state = readJson(STATE_FILE)
+	if not state or tostring(state.place) ~= tostring(game.PlaceId) then return CONFIG.profile, "no state" end
 	local age = os.time() - (tonumber(state.at) or 0)
 	if age > 90 then return CONFIG.profile, "stale" end
 	local nxt = LADDER[CONFIG.profile]
@@ -368,19 +407,14 @@ end
 
 merge(BOOT)
 
-if isfile and readfile and isfile("nullify_config.json") then
-	local ok, body = pcall(readfile, "nullify_config.json")
-	if ok and body then
-		local ok2, decoded = pcall(HttpService.JSONDecode, HttpService, body)
-		if ok2 then
-			merge(decoded)
-			if type(decoded.places) == "table" then
-				local perPlace = decoded.places[tostring(game.PlaceId)]
-				if type(perPlace) == "table" then
-					merge(perPlace)
-					log("per-place config applied")
-				end
-			end
+local fileCfg = readJson("nullify_config.json")
+if fileCfg then
+	merge(fileCfg)
+	if type(fileCfg.places) == "table" then
+		local perPlace = fileCfg.places[tostring(game.PlaceId)]
+		if type(perPlace) == "table" then
+			merge(perPlace)
+			log("per-place config applied")
 		end
 	end
 end
@@ -404,6 +438,31 @@ if BOOT.configUrl and BOOT.configUrl ~= "" then
 		local ok, decoded = pcall(HttpService.JSONDecode, HttpService, body)
 		if ok then merge(decoded) end
 	end)
+end
+
+-- isolate -------------------------------------------------------
+local iso = readJson(ISO_FILE)
+Nullify.isolateStep = tonumber(iso and iso.step) or 0
+
+function Nullify.isolate(on)
+	CONFIG.isolate = on ~= false
+	return CONFIG.isolate
+end
+
+function Nullify.isolateReport()
+	return ("isolate step %d of %d"):format(Nullify.isolateStep, #ORDER)
+end
+
+local function bumpIsolate()
+	if not CONFIG.isolate then return end
+	if Nullify.isolateStep >= #ORDER then return end
+	Nullify.isolateStep = Nullify.isolateStep + 1
+	writeJson(ISO_FILE, { step = Nullify.isolateStep, place = tostring(game.PlaceId) })
+end
+
+function Nullify.isolateReset()
+	Nullify.isolateStep = 0
+	writeJson(ISO_FILE, { step = 0, place = tostring(game.PlaceId) })
 end
 
 -- trial log -----------------------------------------------------
@@ -455,14 +514,10 @@ local function recordKick(reason)
 	local text = tostring(reason)
 	Nullify.lastKick = { t = os.time(), reason = text, trace = "", live = liveList() }
 	local okt, trace = pcall(debug.traceback, "", 2)
-	if okt and type(trace) == "string" then
-		Nullify.lastKick.trace = trace
-	end
+	if okt and type(trace) == "string" then Nullify.lastKick.trace = trace end
 	local body = ("%s  place=%s  live=[%s]  %s"):format(
 		os.date("%Y-%m-%d %H:%M:%S"), tostring(game.PlaceId), Nullify.lastKick.live, text)
-	if Nullify.lastKick.trace ~= "" then
-		body = body .. "\n" .. Nullify.lastKick.trace
-	end
+	if Nullify.lastKick.trace ~= "" then body = body .. "\n" .. Nullify.lastKick.trace end
 	Nullify.detect("kick", text)
 	if appendfile then
 		pcall(appendfile, "nullify_kicks.log", body .. "\n---\n")
@@ -482,11 +537,7 @@ local function pushCapture(kind, ...)
 	end
 	local n = CAP.n + 1
 	CAP.n = n
-	CAP.buf[(n - 1) % CAP_MAX + 1] = {
-		t = os.clock(),
-		k = kind,
-		m = table.concat(parts, " "),
-	}
+	CAP.buf[(n - 1) % CAP_MAX + 1] = { t = os.clock(), k = kind, m = table.concat(parts, " ") }
 	if CONFIG.captureFile and appendfile then
 		pcall(appendfile, "nullify_output.log",
 			("%s %s %s\n"):format(os.date("%H:%M:%S"), kind, table.concat(parts, " ")))
@@ -512,6 +563,52 @@ function Nullify.clearCaptured()
 	CAP.n = 0
 end
 
+-- cost ----------------------------------------------------------
+function Nullify.costReport()
+	local rows = {}
+	for key, total in pairs(Nullify.cost) do
+		local calls = Nullify.calls[key] or 0
+		rows[#rows + 1] = {
+			key = key,
+			totalMs = total * 1000,
+			calls = calls,
+			avgUs = calls > 0 and (total * 1e6 / calls) or 0,
+		}
+	end
+	table.sort(rows, function(a, b) return a.totalMs > b.totalMs end)
+	return rows
+end
+
+function Nullify.costPrint()
+	local out = { "hook                 total ms    calls   avg us" }
+	for _, r in ipairs(Nullify.costReport()) do
+		out[#out + 1] = ("%-20s %9.2f %8d %8.2f"):format(r.key, r.totalMs, r.calls, r.avgUs)
+	end
+	return table.concat(out, "\n")
+end
+
+function Nullify.costReset()
+	Nullify.cost = {}
+	Nullify.calls = {}
+end
+
+-- lag -----------------------------------------------------------
+local LAG_MAX = 120
+
+function Nullify.lagReport()
+	local out = {}
+	for i = 1, #Nullify.lag do
+		local e = Nullify.lag[i]
+		out[#out + 1] = string.format("%7.3f  %5.0f ms", e.t, e.ms)
+	end
+	if #out == 0 then return "no stalls over 80ms" end
+	return table.concat(out, "\n")
+end
+
+function Nullify.lagClear()
+	Nullify.lag = {}
+end
+
 -- trace ring ----------------------------------------------------
 local TRACE_MAX = 250
 local TRACE = { n = 0, buf = {} }
@@ -521,10 +618,8 @@ local function pushTrace(method, self)
 	TRACE.n = n
 	local isInst = typeof(self) == "Instance"
 	TRACE.buf[(n - 1) % TRACE_MAX + 1] = {
-		t = os.clock(),
-		m = method,
-		c = isInst and self.ClassName or "?",
-		n = isInst and self.Name or "?",
+		t = os.clock(), m = method,
+		c = isInst and self.ClassName or "?", n = isInst and self.Name or "?",
 	}
 end
 
@@ -555,10 +650,8 @@ local function pushSpy(method, remote, ...)
 		parts[#parts + 1] = trim(select(i, ...), 60)
 	end
 	SPY.buf[(n - 1) % SPY_MAX + 1] = {
-		t = os.clock(),
-		m = method,
-		r = ok and name or tostring(remote),
-		a = table.concat(parts, ", "),
+		t = os.clock(), m = method,
+		r = ok and name or tostring(remote), a = table.concat(parts, ", "),
 	}
 end
 
@@ -631,12 +724,70 @@ end
 
 function Nullify.detect(kind, detail)
 	Nullify.detections[#Nullify.detections + 1] = {
-		t = os.clock(),
-		kind = tostring(kind),
-		detail = tostring(detail),
+		t = os.clock(), kind = tostring(kind), detail = tostring(detail),
 	}
 	log("detect [%s] %s", kind, detail)
 	if CONFIG.reportOnDetect then task.spawn(Nullify.report) end
+end
+
+-- script manifest -----------------------------------------------
+function Nullify.manifest()
+	local list = {}
+	local ok, all = pcall(origInstances or getinstances)
+	if ok and type(all) == "table" then
+		for i = 1, #all do
+			local inst = all[i]
+			if typeof(inst) == "Instance" and inst:IsA("LuaSourceContainer") then
+				local hash = "?"
+				if bcGet then
+					local okb, code = pcall(bcGet, inst)
+					if okb and type(code) == "string" then hash = djb2(code) end
+				end
+				local okp, path = pcall(function() return inst:GetFullName() end)
+				list[#list + 1] = { path = okp and path or inst.Name, class = inst.ClassName, hash = hash }
+			end
+		end
+	end
+	writeJson(SCRIPT_FILE, list)
+	return #list
+end
+
+function Nullify.manifestDiff()
+	local saved = readJson(SCRIPT_FILE)
+	if type(saved) ~= "table" then return "no saved manifest" end
+	local before = {}
+	for _, row in ipairs(saved) do
+		if type(row) == "table" and row.path then before[row.path] = row.hash end
+	end
+	local out, seen = {}, {}
+	local ok, all = pcall(origInstances or getinstances)
+	if ok and type(all) == "table" then
+		for i = 1, #all do
+			local inst = all[i]
+			if typeof(inst) == "Instance" and inst:IsA("LuaSourceContainer") then
+				local okp, path = pcall(function() return inst:GetFullName() end)
+				path = okp and path or inst.Name
+				seen[path] = true
+				local hash = "?"
+				if bcGet then
+					local okb, code = pcall(bcGet, inst)
+					if okb and type(code) == "string" then hash = djb2(code) end
+				end
+				local was = before[path]
+				if was == nil then
+					out[#out + 1] = "+ " .. path
+				elseif was ~= hash then
+					out[#out + 1] = "~ " .. path .. "  " .. was .. " -> " .. hash
+				end
+			end
+		end
+	end
+	for path in pairs(before) do
+		if not seen[path] then out[#out + 1] = "- " .. path end
+	end
+	table.sort(out)
+	if #out == 0 then return "no changes" end
+	return table.concat(out, "\n")
 end
 
 -- selftest ------------------------------------------------------
@@ -752,62 +903,96 @@ local function scrubAll()
 	end)
 end
 
--- cloak bodies --------------------------------------------------
+-- cloak bodies (level-sensitive ones are not safe()-wrapped) -----
 local rawInfo, rawGetinfo, rawGetUp, rawSetUp, rawGetUps, rawTraceback
 local rawGetfenv, rawSetfenv
 
 if CONFIG.cloakDebug and origInfo then
+	-- +2 accounts for the internal pcall frame and this body
 	rawInfo = function(a, b, c)
 		local real = REALS.info or origInfo
+		if not real then return "[C]" end
 		if typeof(a) == "thread" then
 			local hooked = Nullify.hooks[b]
-			if hooked then return real(a, hooked, c) end
-			if type(b) == "number" then return real(a, b + 1, c) end
-			return real(a, b, c)
+			if hooked then
+				local ok, res = pcall(real, a, hooked, c)
+				if ok then return res end
+				return "[C]"
+			end
+			if type(b) == "number" then
+				local ok, res = pcall(real, a, b + 2, c)
+				return ok and res or "[C]"
+			end
+			local ok, res = pcall(real, a, b, c)
+			return ok and res or "[C]"
 		end
-		if type(a) == "number" then return real(a + 1, b) end
+		if type(a) == "number" then
+			local ok, res = pcall(real, a + 2, b)
+			return ok and res or "[C]"
+		end
 		local hooked = Nullify.hooks[a]
-		if hooked then return real(hooked, b) end
-		local res = real(a, b)
-		if res == nil and b == "s" then return "[C]" end
-		return res
+		if hooked then
+			local ok, res = pcall(real, hooked, b)
+			if ok then return res end
+			return "[C]"
+		end
+		local ok, res = pcall(real, a, b)
+		if ok then
+			if res == nil and b == "s" then return "[C]" end
+			return res
+		end
+		return "[C]"
 	end
 
 	if origGetinfo then
 		rawGetinfo = function(target, ...)
 			local real = REALS.getinfo or origGetinfo
+			if not real then return nil end
 			if type(target) == "function" then
 				local hooked = Nullify.hooks[target]
 				if hooked then
-					local info = real(hooked, ...)
-					if type(info) == "table" then info.func = hooked end
-					return info
+					local ok, info = pcall(real, hooked, ...)
+					if ok and type(info) == "table" then info.func = hooked end
+					return ok and info or nil
 				end
 			elseif type(target) == "number" then
-				target = target + 1
+				target = target + 2
 			end
-			return real(target, ...)
+			local ok, info = pcall(real, target, ...)
+			return ok and info or nil
 		end
 	end
 
 	rawGetUp = function(f, i)
-		return (REALS.getupvalue or origGetUp)(Nullify.hooks[f] or f, i)
+		local real = REALS.getupvalue or origGetUp
+		if not real then return nil end
+		local ok, res = pcall(real, Nullify.hooks[f] or f, i)
+		return ok and res or nil
 	end
 
 	rawSetUp = function(f, i, v)
-		return (REALS.setupvalue or origSetUp)(Nullify.hooks[f] or f, i, v)
+		local real = REALS.setupvalue or origSetUp
+		if not real then return nil end
+		local ok, res = pcall(real, Nullify.hooks[f] or f, i, v)
+		return ok and res or nil
 	end
 
 	if origGetUps then
 		rawGetUps = function(f)
-			return (REALS.getupvalues or origGetUps)(Nullify.hooks[f] or f)
+			local real = REALS.getupvalues or origGetUps
+			if not real then return nil end
+			local ok, res = pcall(real, Nullify.hooks[f] or f)
+			return ok and res or nil
 		end
 	end
 
 	if CONFIG.cloakTraceback and origTraceback then
 		rawTraceback = function(msg, level)
-			local res = (REALS.traceback or origTraceback)(msg, (tonumber(level) or 1) + 1)
-			if type(res) ~= "string" then return res end
+			local real = REALS.traceback or origTraceback
+			if not real then return "" end
+			local ok, res = pcall(real, msg, (tonumber(level) or 1) + 2)
+			if not ok or type(res) ~= "string" then return ok and res or "" end
+			if #res < 200 then return res end
 			local kept = {}
 			for line in res:gmatch("[^\n]+") do
 				if not line:find("=nullify:", 1, true) then kept[#kept + 1] = line end
@@ -820,24 +1005,40 @@ end
 if CONFIG.cloakEnvironments and origGetfenv then
 	rawGetfenv = function(f)
 		local real = REALS.getfenv or origGetfenv
+		if not real then return nil end
 		if type(f) == "function" then
 			local hooked = Nullify.hooks[f]
-			if hooked then return real(hooked) end
-			return real(f)
+			if hooked then
+				local env = Nullify.envs[hooked]
+				if env ~= nil then return env end
+				local ok, res = pcall(real, hooked)
+				return ok and res or nil
+			end
+			local env = Nullify.envs[f]
+			if env ~= nil then return env end
+			local ok, res = pcall(real, f)
+			return ok and res or nil
 		end
-		if type(f) == "number" then return real(f + 1) end
-		return real(1)
+		local n = tonumber(f) or 1
+		local ok, res = pcall(real, n + 2)
+		return ok and res or nil
 	end
 	if origSetfenv then
 		rawSetfenv = function(f, t)
+			local real = REALS.setfenv or origSetfenv
+			if not real then return nil end
+			local target = f
 			if type(f) == "function" then
-				f = Nullify.hooks[f] or f
+				target = Nullify.hooks[f] or f
 			elseif type(f) == "number" then
-				f = f + 1
-			else
-				f = 1
+				target = f + 2
 			end
-			return (REALS.setfenv or origSetfenv)(f, t)
+			local ok, res = pcall(real, target, t)
+			if ok then
+				if type(target) == "function" then Nullify.envs[target] = t end
+				return res
+			end
+			return nil
 		end
 	end
 end
@@ -896,7 +1097,7 @@ end
 function Nullify.census(includeNil)
 	local out = {}
 	local pool = {}
-	local ok, all = pcall(REALS.getinstances or getinstances)
+	local ok, all = pcall(REALS.getinstances or origInstances or getinstances)
 	if ok and type(all) == "table" then
 		for i = 1, #all do pool[#pool + 1] = all[i] end
 	end
@@ -1038,8 +1239,7 @@ end
 function Nullify.blockKill()
 	if not origGc then return end
 	local gc = REALS.getgc or origGc
-	local seen = {}
-	local hits = 0
+	local seen, hits = {}, 0
 
 	task.spawn(function()
 		local ok, pool = pcall(gc, true)
@@ -1050,9 +1250,7 @@ function Nullify.blockKill()
 				local kill = rawget(v, "Kill")
 				if type(kill) == "function" and not seen[kill] then
 					local specific = not CONFIG.killFilter
-					if not specific and type(rawget(v, "Kick")) == "function" then
-						specific = true
-					end
+					if not specific and type(rawget(v, "Kick")) == "function" then specific = true end
 					if not specific and origInfo then
 						local oks, src = pcall(REALS.info or origInfo, kill, "s")
 						if oks and type(src) == "string" then
@@ -1064,7 +1262,7 @@ function Nullify.blockKill()
 					end
 					if specific then
 						seen[kill] = true
-						if addHook(kill, "kill:" .. tostring(hits + 1), function() end, function() end) then
+						if addHook(kill, "kill" .. (hits + 1), function() end, function() end) then
 							hits = hits + 1
 						end
 					end
@@ -1116,7 +1314,7 @@ function Nullify.gui()
 	sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 
 	local frame = Instance.new("Frame")
-	frame.Size = UDim2.fromOffset(310, 250)
+	frame.Size = UDim2.fromOffset(320, 288)
 	frame.Position = UDim2.new(0, 20, 0, 90)
 	frame.BackgroundColor3 = Color3.fromRGB(16, 16, 18)
 	frame.BorderSizePixel = 0
@@ -1152,7 +1350,7 @@ function Nullify.gui()
 	status.Parent = frame
 
 	local output = Instance.new("TextLabel")
-	output.Size = UDim2.new(1, -20, 0, 118)
+	output.Size = UDim2.new(1, -20, 0, 150)
 	output.Position = UDim2.fromOffset(10, 58)
 	output.BackgroundColor3 = Color3.fromRGB(24, 24, 28)
 	output.BorderSizePixel = 0
@@ -1167,24 +1365,24 @@ function Nullify.gui()
 
 	local row = Instance.new("Frame")
 	row.Size = UDim2.new(1, -20, 0, 24)
-	row.Position = UDim2.fromOffset(10, 182)
+	row.Position = UDim2.fromOffset(10, 216)
 	row.BackgroundTransparency = 1
 	row.Parent = frame
 
 	local layout = Instance.new("UIListLayout")
 	layout.FillDirection = Enum.FillDirection.Horizontal
-	layout.Padding = UDim.new(0, 4)
+	layout.Padding = UDim.new(0, 3)
 	layout.Parent = row
 
-	local function button(text, fn)
+	local function button(text, fn, width)
 		local b = Instance.new("TextButton")
-		b.Size = UDim2.new(0, 55, 1, 0)
+		b.Size = UDim2.new(0, width or 48, 1, 0)
 		b.BackgroundColor3 = Color3.fromRGB(32, 32, 38)
 		b.BorderSizePixel = 0
 		b.Text = text
 		b.TextColor3 = Color3.fromRGB(222, 222, 230)
 		b.Font = Enum.Font.GothamMedium
-		b.TextSize = 11
+		b.TextSize = 10
 		b.Parent = row
 		b.MouseButton1Click:Connect(function()
 			local ok, res = pcall(fn)
@@ -1193,14 +1391,12 @@ function Nullify.gui()
 	end
 
 	button("verify", function() output.Text = (Nullify.status()) end)
-	button("bench", function()
-		local r = Nullify.bench(20000)
-		output.Text = ("%.2f us/call over %d"):format(r.perCallUs, r.n)
-	end)
+	button("cost", function() output.Text = Nullify.costPrint() end)
+	button("lag", function() output.Text = Nullify.lagReport() end)
 	button("audit", function()
 		local lines = {}
 		for i, r in ipairs(Nullify.audit()) do
-			if i > 7 then break end
+			if i > 8 then break end
 			lines[#lines + 1] = ("%s %dx %s"):format(r.hit and "!" or " ", r.count, r.owner)
 		end
 		output.Text = table.concat(lines, "\n")
@@ -1214,8 +1410,8 @@ function Nullify.gui()
 	end)
 
 	local bottom = Instance.new("TextLabel")
-	bottom.Size = UDim2.new(1, -20, 0, 32)
-	bottom.Position = UDim2.fromOffset(10, 210)
+	bottom.Size = UDim2.new(1, -20, 0, 40)
+	bottom.Position = UDim2.fromOffset(10, 244)
 	bottom.BackgroundTransparency = 1
 	bottom.Text = "uninstall"
 	bottom.TextColor3 = Color3.fromRGB(200, 130, 130)
@@ -1367,14 +1563,16 @@ function Nullify.verify()
 
 	if CONFIG.cloakDebug and hookfn then
 		local dummy = function() return 1 end
-		local rec = addHook(dummy, "verify:dummy", function() return 1 end, function() return nil end)
+		local rec = addHook(dummy, "verify", function() return 1 end, function() return nil end)
 		if rec then
 			local ok, src = pcall(debug.info, rec.wrapped, "s")
 			check("debug.source", ok and type(src) == "string" and src ~= "[C]",
 				"debug.info reports " .. tostring(src))
 			if CONFIG.cloakEnvironments then
 				local okg, env = pcall(getfenv, rec.wrapped)
-				check("debug.env", okg and env == getfenv(dummy), "getfenv does not match original")
+				local expect = pcall(getfenv, dummy)
+				check("debug.env", okg and expect and env == getfenv(dummy),
+					"got " .. tostring(env))
 			end
 			removeHook(rec)
 		else
@@ -1387,8 +1585,9 @@ function Nullify.verify()
 		local okp, env = pcall(probe)
 		check("getfenv.level", okp and type(env) == "table",
 			"getfenv(1) returned " .. tostring(env))
-		local okz = pcall(getfenv)
-		check("getfenv.zero", okz, "getfenv() threw")
+		local okz, zero = pcall(getfenv)
+		check("getfenv.zero", okz and type(zero) == "table",
+			"getfenv() returned " .. tostring(zero))
 	end
 
 	if CONFIG.capture then
@@ -1428,9 +1627,7 @@ function Nullify.bench(n)
 	if rec then removeHook(rec) end
 
 	return {
-		n = n,
-		plainMs = plainMs,
-		hookedMs = hookedMs,
+		n = n, plainMs = plainMs, hookedMs = hookedMs,
 		perCallUs = (plainMs + hookedMs) * 1000 / (n * 2),
 	}
 end
@@ -1447,9 +1644,7 @@ function Nullify.status()
 	end
 	local line = ("Nullify v%s %s  %d/%d  hooks=%d  fail=%d"):format(
 		NUL_VERSION, CONFIG.profile, pass, #checks, count(HOOKS), #Nullify.failures)
-	if #failed > 0 then
-		line = line .. "  broken: " .. table.concat(failed, ",")
-	end
+	if #failed > 0 then line = line .. "  broken: " .. table.concat(failed, ",") end
 	return line, checks
 end
 
@@ -1459,8 +1654,7 @@ function Nullify.dump()
 		"executor: " .. tostring(pick(identifyexecutor) and identifyexecutor() or "?"),
 		"identity: " .. tostring(getid and getid() or "?"),
 		"place: " .. tostring(game.PlaceId) .. " job: " .. tostring(game.JobId),
-		"hooks: " .. tostring(count(HOOKS)),
-		"live: " .. liveList(),
+		"hooks: " .. tostring(count(HOOKS)) .. " live: " .. liveList(),
 		"detections: " .. tostring(#Nullify.detections),
 		"failures: " .. tostring(#Nullify.failures),
 	}
@@ -1483,6 +1677,16 @@ function Nullify.dump()
 		table.insert(out, "output:")
 		for line in captured:gmatch("[^\n]+") do table.insert(out, "  " .. line) end
 	end
+	local cost = Nullify.costPrint()
+	if #Nullify.cost > 0 then
+		table.insert(out, "cost:")
+		for line in cost:gmatch("[^\n]+") do table.insert(out, "  " .. line) end
+	end
+	local lag = Nullify.lagReport()
+	if lag ~= "no stalls over 80ms" then
+		table.insert(out, "lag:")
+		for line in lag:gmatch("[^\n]+") do table.insert(out, "  " .. line) end
+	end
 	local census = Nullify.census(true)
 	table.insert(out, "suspect scripts: " .. tostring(#census))
 	for _, hit in ipairs(census) do
@@ -1502,7 +1706,6 @@ end
 
 -- installers ----------------------------------------------------
 local INSTALLERS = {}
-local ORDER = { "namecall", "debug", "env", "warn", "print", "require", "http", "conn", "traceback" }
 
 INSTALLERS.warn = function()
 	if not origWarn then return end
@@ -1560,29 +1763,27 @@ INSTALLERS.namecall = function()
 		local ok, mt = pcall(getrawmetatable, Game)
 		if ok and type(mt) == "table" then
 			local orig = rawget(mt, "__namecall")
-			if type(orig) == "function" then
-				addHook(orig, "namecall", body, realNamecall)
-			end
+			if type(orig) == "function" then addHook(orig, "namecall", body, realNamecall) end
 		end
 	end
 end
 
 INSTALLERS.debug = function()
-	if rawInfo then addHook(origInfo, "info", rawInfo, realInfo, dbg, "info") end
-	if rawGetinfo then addHook(origGetinfo, "getinfo", rawGetinfo, realGetinfo, dbg, "getinfo") end
-	if rawGetUp then addHook(origGetUp, "getupvalue", rawGetUp, realGetUp, dbg, "getupvalue") end
-	if rawSetUp then addHook(origSetUp, "setupvalue", rawSetUp, realSetUp, dbg, "setupvalue") end
-	if rawGetUps then addHook(origGetUps, "getupvalues", rawGetUps, realGetUps, dbg, "getupvalues") end
+	if rawInfo then addHook(origInfo, "info", rawInfo, realInfo, dbg, "info", true) end
+	if rawGetinfo then addHook(origGetinfo, "getinfo", rawGetinfo, realGetinfo, dbg, "getinfo", true) end
+	if rawGetUp then addHook(origGetUp, "getupvalue", rawGetUp, realGetUp, dbg, "getupvalue", true) end
+	if rawSetUp then addHook(origSetUp, "setupvalue", rawSetUp, realSetUp, dbg, "setupvalue", true) end
+	if rawGetUps then addHook(origGetUps, "getupvalues", rawGetUps, realGetUps, dbg, "getupvalues", true) end
 end
 
 INSTALLERS.env = function()
-	if rawGetfenv then addHook(origGetfenv, "getfenv", rawGetfenv, realGetfenv, renv, "getfenv") end
-	if rawSetfenv then addHook(origSetfenv, "setfenv", rawSetfenv, realSetfenv, renv, "setfenv") end
+	if rawGetfenv then addHook(origGetfenv, "getfenv", rawGetfenv, realGetfenv, renv, "getfenv", true) end
+	if rawSetfenv then addHook(origSetfenv, "setfenv", rawSetfenv, realSetfenv, renv, "setfenv", true) end
 end
 
 INSTALLERS.traceback = function()
 	if rawTraceback then
-		addHook(origTraceback, "traceback", rawTraceback, realTraceback, dbg, "traceback")
+		addHook(origTraceback, "traceback", rawTraceback, realTraceback, dbg, "traceback", true)
 	end
 end
 
@@ -1689,7 +1890,9 @@ if CONFIG.cleanGlobals then
 	end)
 end
 
-for _, key in ipairs(ORDER) do
+local limit = CONFIG.isolate and math.min(Nullify.isolateStep, #ORDER) or #ORDER
+for i = 1, limit do
+	local key = ORDER[i]
 	local enabled
 	if key == "debug" then enabled = CONFIG.cloakDebug
 	elseif key == "env" then enabled = CONFIG.cloakEnvironments
@@ -1713,7 +1916,7 @@ task.spawn(function()
 	for i = 1, #STEPS do
 		local ok, err = pcall(STEPS[i])
 		if not ok then fail("step." .. i, err) end
-		if CONFIG.deferInstall then task.wait() end
+		if CONFIG.deferInstall then task.wait(CONFIG.stepDelay) end
 	end
 	Nullify.ready = true
 	Nullify.mark()
@@ -1721,7 +1924,16 @@ task.spawn(function()
 end)
 
 -- watchdog ------------------------------------------------------
+local prevBeat = os.clock()
 track(RunService.Heartbeat:Connect(function()
+	local now = os.clock()
+	local delta = now - prevBeat
+	prevBeat = now
+	if delta > 0.08 then
+		Nullify.lag[#Nullify.lag + 1] = { t = now, ms = delta * 1000 }
+		if #Nullify.lag > LAG_MAX then table.remove(Nullify.lag, 1) end
+	end
+
 	for i = 1, #HOOKS do
 		local rec = HOOKS[i]
 		if rec.field and rec.tbl and rec.tbl[rec.field] ~= rec.wrapped then
@@ -1742,9 +1954,12 @@ track(RunService.Heartbeat:Connect(function()
 end))
 
 task.spawn(function()
+	local alive = 0
 	while Nullify.installed do
 		pcall(applyLocks)
 		pcall(Nullify.mark)
+		alive = alive + 5
+		if alive % 60 == 0 then pcall(bumpIsolate) end
 		task.wait(5)
 	end
 end)
