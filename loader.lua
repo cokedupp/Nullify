@@ -1,6 +1,6 @@
 --!nocheck
 -- Nullify loader — integrity pin, disk cache, teleport re-injection
-local VERSION    = "2.4"
+local VERSION    = "2.5"
 local RAW        = "https://raw.githubusercontent.com/cokedupp/Nullify/main/nullify.lua"
 local MIRROR     = "https://cdn.jsdelivr.net/gh/cokedupp/Nullify@main/nullify.lua"
 local CONFIG_URL = ""
@@ -60,6 +60,13 @@ if not source then
 end
 
 local hash = djb2(source)
+
+-- printed with warn AND written to disk, because executors hide print
+warn("[NUL] payload hash " .. hash)
+if writefile then
+	pcall(writefile, "nullify_hash.txt", hash .. "  v" .. VERSION .. "\n")
+end
+
 if PIN ~= "" and hash ~= PIN then
 	error(("[NUL] integrity mismatch %s ~= %s"):format(hash, PIN), 0)
 end
@@ -81,4 +88,4 @@ setfenv(chunk, sandbox)
 local ok, runErr = pcall(chunk)
 if not ok then error("[NUL] runtime error: " .. tostring(runErr), 0) end
 
-print(("[NUL] v%s loaded (%s)"):format(VERSION, hash))
+warn(("[NUL] v%s armed (%s)"):format(VERSION, hash))
