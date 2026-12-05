@@ -1,4 +1,23 @@
 # Changelog
+## 2.6
+- **`freeze()` / `reapply()` / `rollback()`** — pull every hook at once and put them back, or undo
+  the most recent single hook. `freeze` is the panic button when a game starts fighting
+- **`timeline()` / `timelineDump()` / `timelineClear()`** — detections, kicks, stalls, installs and
+  unhooks in one chronological feed, folded into `dump()`. `dump()` is now a single artifact
+- **`installCost` accounting** — every installer is timed in ms and reported as `install:<hook>` in
+  `costPrint`, so a slow `hookmetamethod` is visible instead of inferred
+- **`protect()`** — reads the Humanoid's own WalkSpeed/JumpPower and locks them, rather than
+  assuming 16/50
+- **`characterSnapshot()` / `characterDiff()`** — part-list diffing; detectors that bolt marker
+  parts onto the character show up
+- **`export()` / `import()` / `preset(name, save)`** — portable config as JSON, saved presets on disk
+- **Loader returns the payload hash** and writes it to `getgenv().NULLIFY_HASH`, `print`, `warn`,
+  `nullify_hash.txt` and `Nullify/hash.txt` with a `makefolder` fallback
+- GUI: `time` button, `freeze` / `reapply` row
+- `CONFIG.isolate` was never initialised, so `isolate = true` in `NULLIFY_BOOT` was silently ignored
+- `namecall` installs last now — `hookmetamethod` on the DataModel is the expensive call and it
+  should not delay the cheap hooks
+
 ## 2.5
 - **`cost()` / `costPrint()` / `costReset()`** — per-hook microsecond accounting. Sorted by total time,
   so a freeze names itself instead of needing a bisect. Enable with `cost = true`
