@@ -5,7 +5,7 @@
 local REPO   = "cokedupp/Nullify"
 local BRANCH = "main"
 local FILE   = "nullify.lua"
-local PIN    = ""            -- "" = just print the hash, paste 8 chars to enforce
+local PIN    = "1ee9289c"            
 local TRIES  = 3
 local MINLEN = 4000
 
